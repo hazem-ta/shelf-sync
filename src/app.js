@@ -3,14 +3,18 @@ const express = require('express');
 const db = require('./db');
 const productsRouter = require('./routes/products');
 const purchasesRouter = require('./routes/purchases');
+const suppliersRouter = require('./routes/suppliers');
 const salesRouter = require('./routes/sales');
+const customersRouter = require('./routes/customers');
 const returnsRouter = require('./routes/returns');
-const moneyRouter = require('./routes/money');
+const safesRouter = require('./routes/safes');
 const reportsRouter = require('./routes/reports');
 const backupRouter = require('./routes/backup');
 const pagesRouter = require('./routes/pages');
 const { renderPage, renderErrorPage } = require('./lib/layout');
 const { getSettings } = require('./lib/settings');
+const { getBackupReminder } = require('./lib/backup');
+const { getLowStockCount } = require('./services/productsService');
 
 const app = express();
 
@@ -55,23 +59,38 @@ app.use((req, res, next) => {
   next();
 });
 
-// Lets start.vbs tell this app apart from anything else listening on the port.
+// Lets launcher detect this app cleanly.
 app.get('/health', (req, res) => {
   res.set('Cache-Control', 'no-store').type('text').send('shop-app-ok');
 });
+
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 app.use((req, res, next) => {
-  res.locals.settings = getSettings();
+  const settings = getSettings();
+  const navBadges = {
+    lowStockCount: getLowStockCount(),
+    backupWarning: Boolean(getBackupReminder())
+  };
+  Object.defineProperty(settings, '_navBadges', {
+    value: navBadges,
+    enumerable: false,
+    configurable: true
+  });
+  res.locals.settings = settings;
+  res.locals.navBadges = navBadges;
   next();
 });
 
 app.use('/products', productsRouter);
 app.use('/purchases', purchasesRouter);
+app.use('/suppliers', suppliersRouter);
 app.use('/sales', salesRouter);
+app.use('/customers', customersRouter);
 app.use('/returns', returnsRouter);
-app.use('/expenses', moneyRouter);
+app.use('/safes', safesRouter);
+app.get('/expenses', (req, res) => res.redirect('/safes?tab=expenses'));
 app.use('/reports', reportsRouter);
 app.use('/backup', backupRouter);
 app.use(pagesRouter);
@@ -114,7 +133,7 @@ app.use((error, req, res, next) => {
   console.error(error);
   res.status(500).send(renderErrorPage(
     'حصل خطأ',
-    'حصل خطأ غير متوقع. جرّب تقفل البرنامج وتفتحه تاني. لو المشكلة فضلت، كلّم حازم.'
+    'حصل خطأ غير متوقع. جرّب تقفل البرنامج وتفتحه تاني.'
   ));
 });
 

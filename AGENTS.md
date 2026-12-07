@@ -1,54 +1,33 @@
 # AGENTS.md
 
-Offline, single-user shop-management app for one Windows PC. Arabic RTL UI, server-rendered HTML, Express 5 + better-sqlite3, CommonJS, no build step.
+Offline, single-user shop-management app (v2) for one Windows PC. Arabic RTL UI, server-rendered HTML + lightweight Vanilla JS UX, Express 5 + better-sqlite3, CommonJS, no build step.
 
 ## Read first
 
-- `PROJECT_DOCS.md` — final product decisions and explicit non-goals. Ask before assuming anything it doesn't cover.
-- `README.md` — Egyptian-Arabic guide for the shop owner.
+- `PROJECT_DOCS.md` — v2 product decisions and scope.
+- `README.md` — Egyptian-Arabic guide for the shop owner and distribution.
 - `CLAUDE.md` — general working rules.
 
 ## Commands
 
-- `npm install` (Node >= 22), then `npm start` or `node server.js` → http://127.0.0.1:3000
-- For the owner flow, run `start.vbs` (first run creates a «برنامج المحل» desktop shortcut, starts `start.bat` hidden if needed, then opens the browser). `start.vbs` checks `GET /health` (`shop-app-ok`) to detect this app specifically, and `start.bat` appends to `data/server.log`. `stop.vbs` asks for confirmation and calls the guarded `POST /shutdown` (`x-shutdown: shop`). `start.vbs` is UTF-16LE with a BOM; keeping Arabic copy in it requires that encoding.
-- No tests, lint, typecheck, or build. `CLAUDE.md`'s test-first rule adapts here: verify by running the server and exercising the affected page; don't invent commands.
-- If port 3000 is busy, `server.js` exits 0 without starting. The launcher detects the running server and only opens the browser.
+- `npm install` (Node >= 22), then `npm start` or `node server.js` -> http://127.0.0.1:3000
+- `npm test` — runs `node --test` against isolated temp `SHOP_DATA_DIR` directories.
+- Launcher: `start.vbs` (UTF-16LE with BOM) checks `GET /health` (`shop-app-ok`), starts `start.bat` hidden if needed, and opens the app in standalone `--app` desktop window mode. `stop.vbs` calls `POST /shutdown` (`x-shutdown: shop`).
+- Packaging: `packaging/build-release.ps1` + `packaging/installer.iss` stage a standalone Windows distribution with bundled `node.exe`.
 
-## Wiring
+## Architecture & Wiring
 
-- `server.js` → `src/app.js` (mounts routers) → `src/routes/*`.
-- `/expenses` is `src/routes/money.js` (expenses + owner withdraw/deposit). `/` and `/settings` are `src/routes/pages.js`.
-- `src/db.js` opens `data/shop.db` and auto-applies `src/migrations/*.sql` in filename order the moment anything requires it.
-- Shared helpers live in `src/lib/`; pages are HTML template strings built with `renderPage`.
-- Client JS only handles dynamic invoice lines and the inline quick-add for customers/suppliers (`public/js/*`). Everything else is server-rendered.
+- `server.js` -> `src/app.js` -> `src/routes/*` -> `src/services/*` -> `src/db.js`.
+- `src/db.js` opens `data/shop.db` (or `SHOP_DATA_DIR/shop.db`) and applies `src/migrations/*.sql` in filename order.
+- Shared helpers live in `src/lib/` (`money.js`, `quantity.js`, `phone.js`, `names.js`, `date.js`, `html.js`, `layout.js`, `settings.js`, `backup.js`, `browser.js`, `paths.js`).
+- Business rules and atomic `db.transaction` logic live in `src/services/*`.
 
-## Invariants
+## Invariants (v2)
 
-- Money is integer piastres. Always use `parseMoney` / `formatMoney` from `src/lib/money.js`; never store or compare floats.
-- Quantities are integer smallest units: counts for `piece` / `roll`, centimeters for `meter`. Use `src/lib/quantity.js`. Meter line totals are `Math.round(qty * price / 100)`.
-- Stock, cash, and balances never go negative. Sales decrement with `WHERE stock_qty >= ?` and abort when 0 rows change; returns are capped at `qty - returned_qty` (and cumulative line total capped at original `line_total`) and re-checked inside the transaction. Cash outflows (expenses, owner withdraw, purchase `paid`, supplier payments, sale-return cash refund, and cancelling deposits/customer payments) check `getCashBalance()` before and inside `db.transaction`.
-- Wrap every stock or cash mutation in `db.transaction`; validate before, re-validate inside.
-- Soft-cancelled entries (`cancelled_at` on `expenses`, `owner_cash`, `customer_payments`, `supplier_payments`) remain visible as «ملغي» and MUST be excluded (`cancelled_at IS NULL`) from all balance, cash, and report sums.
-- Sales may include an optional `discount` (`sales.discount`, integer piastres, `< subtotal`); `sales.total` stores the net due after discount. Sale returns on discounted invoices refund proportionally (`Math.round(gross * sale.total / subtotal)`) and cumulative `sale_returns.total` never exceeds `sale.total`.
-- Product `stock_qty` can be edited on `/products/:id/edit` only before any `sale_items` or `purchase_items` exist for that product; afterwards it is read-only and enforced inside `db.transaction`.
-- `src/app.js` enforces local `Host` (`127.0.0.1` / `localhost`) and same-origin `POST` requests to prevent DNS rebinding and cross-site POSTs.
-- Sales `invoice_no` is generated by the system from `settings.next_invoice_serial` and is `UNIQUE COLLATE NOCASE`. Keep the constraint fallback; don't ask for manual input.
-- Customer/supplier balances and cash totals are derived on read (`src/lib/balances.js`, `src/lib/totals.js`). Don't denormalize them.
-- Escape all user-provided text with `escapeHtml`.
-- UI copy is Egyptian Arabic; digits are Latin and dates Gregorian. Validation errors are Arabic and shown with `renderErrors`; use `error.userMessage` for transaction-time failures.
-- Opening stock is one-shot via `settings.opening_stock_done`; don't allow a second entry.
-- Customer/supplier/product names are compared with `normalizeName` from `src/lib/names.js`; duplicates are rejected (products by name + unit) and the inline quick-add selects the existing record instead of inserting.
-- Invoice, return, expense and payment dates can't be in the future (`isFutureDate`); `paid` empty on the server means 0, and the invoice forms auto-fill it with the total until the owner edits it.
-- All forms are guarded against double submit by `public/js/form-guard.js`.
-- Sales and purchases currently have no edit/delete routes; don't assume invoice editing exists.
-
-## Data and schema
-
-- `data/shop.db` is real, gitignored data. Any script that requires `src/db.js` creates/migrates it — never point tests or experiments at it. For throwaway test runs, set `SHOP_DATA_DIR` (used by `src/lib/paths.js`) and `SHOP_BACKUP_DIR` (used by `src/lib/backup.js`).
-- Schema changes go in a new numbered `src/migrations/NNN_name.sql`. Never edit an applied migration. `src/db.js` writes `data/shop-before-migration-<stamp>.db` before applying any pending migration and aborts if that copy fails.
-- Backup destination defaults to `Documents\Shop Backups`, is chosen with a native Windows folder dialog, and is stored in `data/backup-info.json` (not in the DB). On every server start (once `app.listen` succeeds), `runAutoBackup()` in `src/lib/backup.js` writes a `-auto.db` backup (pruning old auto copies beyond 30 without updating manual backup info). The home page reminds the owner if no manual backup exists or the last one is older than 7 days. The restore list shows backups (manual and auto) from the chosen folder plus drive roots. Restore stages `data/restore-pending.db`, exits the process, and `src/db.js` swaps it in on next start. Restore is destructive but writes a `shop-before-restore-*.db` safety copy first.
-
-## Scope guardrails
-
-Do not add: taxes, PIN/users, credit limits, prepayments, supplier discounts, multiple payment methods, low-stock alerts, logos, loan tracking, internet/cloud, or automatic roll↔meter conversion. See `PROJECT_DOCS.md` §9. Prefer the simplest UI a non-technical shop owner can use.
+- **Money:** integer piastres via `src/lib/money.js`. Never store or compare floats.
+- **Quantities:** strictly **whole integers** (`parseWholeQty` in `src/lib/quantity.js`). Invoices and returns require `qty >= 1`; opening stock requires `>= 0`; dual-unit `major_factor >= 2`; `base_qty = qty * unit_factor`; `line_total = qty * unit_price`.
+- **Two fixed safes:** `'cash'` and `'wallet'`. Never store mutable safe or party balances; derive them from confirmed records (`cancelled_at IS NULL`) via `src/services/safesService.js`, `customersService.js`, `suppliersService.js`.
+- **Non-negative guarantees:** stock (`WHERE stock_qty >= ?`), both safes (checked before and inside `db.transaction`), and customer/supplier balances never go negative.
+- **Historical snapshots:** `sale_items` and `purchase_items` snapshot `product_name`, `company_name`, `unit_type`, `unit_label`, `unit_factor`, `unit_price` (and `unit_cost` on sales). Future product edits never affect past invoices or profit.
+- **Security & encoding:** `src/app.js` enforces local `Host` (`127.0.0.1` / `localhost`) and same-origin `POST`. Escape all user text with `escapeHtml`. Keep `.vbs` files with Arabic text encoded as UTF-16LE with BOM.
+- **Test safety:** never point tests at `data/shop.db`. Always set `SHOP_DATA_DIR` and `SHOP_BACKUP_DIR` before requiring `src/db`.

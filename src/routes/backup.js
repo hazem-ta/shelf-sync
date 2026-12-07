@@ -111,7 +111,7 @@ function validateBackup(filePath) {
       check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name)
     );
 
-    for (const table of ['settings', 'products', 'sales', 'purchases', 'schema_migrations']) {
+    for (const table of ['settings', 'units', 'products', 'sales', 'purchases', 'safe_transfers', 'schema_migrations']) {
       if (!tables.has(table)) throw new Error(`backup is missing table: ${table}`);
     }
 

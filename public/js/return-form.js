@@ -2,36 +2,34 @@
   const form = document.getElementById('return-form');
   if (!form) return;
 
-  const balance = Math.max(Number(form.dataset.balance || 0), 0);
-  const saleTotal = Number(form.dataset.saleTotal || 0);
-  const saleSubtotal = Number(form.dataset.saleSubtotal || 0);
-  const remainingSaleTotal = Number(form.dataset.remainingSaleTotal || 0);
-  const grossCell = document.getElementById('return-gross');
-  const totalCell = document.getElementById('return-total');
-  const creditCell = document.getElementById('return-credit');
-  const refundCell = document.getElementById('return-refund');
+  const grossEl = document.getElementById('return-gross');
+  const totalEl = document.getElementById('return-total');
+  const creditEl = document.getElementById('return-credit');
+  const refundEl = document.getElementById('return-refund');
+  const safeWrap = document.getElementById('refund-safe-wrap');
 
-  function normalize(value) {
+  const invoiceOpenDebt = Number(form.dataset.invoiceDebt || 0);
+  const partyBalance = Number(form.dataset.partyBalance || 0);
+  const hasParty = form.dataset.hasParty === '1';
+  const invoiceTotal = Number(form.dataset.invoiceTotal || 0);
+  const invoiceSubtotal = Number(form.dataset.invoiceSubtotal || 0);
+  const remainingInvoiceTotal = Number(form.dataset.remainingTotal || 0);
+  const hasDiscount = invoiceSubtotal > invoiceTotal && invoiceTotal > 0;
+
+  function normalizeDigits(value) {
     return String(value ?? '')
-      .replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)))
-      .replace(/[۰-۹]/g, (digit) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(digit)))
-      .replace(/٫/g, '.')
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
       .replace(/,/g, '')
       .trim();
   }
 
-  function parseQuantity(unit, value) {
-    const text = normalize(value);
-
-    if (unit === 'meter') {
-      if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
-      const centimeters = Math.round(Number(text) * 100);
-      return Number.isSafeInteger(centimeters) ? centimeters : null;
-    }
-
+  function parseWholeQty(value) {
+    const text = normalizeDigits(value);
+    if (!text) return 0;
     if (!/^\d+$/.test(text)) return null;
-    const quantity = Number(text);
-    return Number.isSafeInteger(quantity) ? quantity : null;
+    const q = Number(text);
+    return Number.isSafeInteger(q) && q >= 0 ? q : null;
   }
 
   function formatMoney(piastres) {
@@ -41,60 +39,71 @@
     })} ج.م`;
   }
 
-  function updateRow(input) {
-    const unit = input.dataset.unit;
-    const price = Number(input.dataset.price || 0);
-    const remainingQty = Number(input.dataset.remainingQty || 0);
-    const remainingTotal = Number(input.dataset.remainingTotal || 0);
-    const quantity = parseQuantity(unit, input.value);
-    const cell = input.closest('tr').querySelector('.return-line-total');
-    let lineTotal = 0;
-
-    if (quantity !== null && quantity > 0 && price > 0) {
-      if (remainingQty > 0 && quantity === remainingQty) {
-        lineTotal = remainingTotal;
-      } else {
-        lineTotal = unit === 'meter'
-          ? Math.round((quantity * price) / 100)
-          : quantity * price;
-        if (remainingQty > 0 && quantity < remainingQty && lineTotal > remainingTotal) {
-          lineTotal = remainingTotal;
-        }
-      }
-    }
-
-    cell.dataset.total = String(lineTotal);
-    cell.textContent = formatMoney(lineTotal);
+  function getSettlementMode() {
+    const checked = form.querySelector('input[name="settlement_mode"]:checked');
+    return checked ? checked.value : 'invoice';
   }
 
-  function updateTotals() {
-    let grossTotal = 0;
+  function update() {
+    let gross = 0;
+    let allRemainingReturned = true;
 
     form.querySelectorAll('.return-qty').forEach((input) => {
-      grossTotal += Number(input.closest('tr').querySelector('.return-line-total').dataset.total || 0);
+      const row = input.closest('tr');
+      const totalCell = row.querySelector('.return-line-total');
+      const price = Number(input.dataset.price || 0);
+      const remainingQty = Number(input.dataset.remainingQty || 0);
+      const remainingTotal = Number(input.dataset.remainingTotal || 0);
+      const qty = parseWholeQty(input.value);
+
+      let lineTotal = 0;
+      if (qty !== null && qty > 0 && qty <= remainingQty) {
+        lineTotal = qty === remainingQty ? remainingTotal : Math.min(qty * price, remainingTotal);
+      }
+
+      if (qty !== remainingQty) {
+        allRemainingReturned = false;
+      }
+
+      totalCell.textContent = formatMoney(lineTotal);
+      gross += lineTotal;
     });
 
-    let total = grossTotal;
-    if (saleSubtotal > saleTotal && saleSubtotal > 0) {
-      const proportional = Math.round((grossTotal * saleTotal) / saleSubtotal);
-      total = Math.min(proportional, remainingSaleTotal);
+    let netTotal = gross;
+    if (hasDiscount) {
+      netTotal = allRemainingReturned
+        ? remainingInvoiceTotal
+        : Math.min(Math.round((gross * invoiceTotal) / invoiceSubtotal), remainingInvoiceTotal);
+    } else {
+      netTotal = Math.min(gross, remainingInvoiceTotal);
     }
 
-    const credit = Math.min(total, balance);
-    const refund = total - credit;
+    let credit = 0;
+    if (hasParty) {
+      const mode = getSettlementMode();
+      credit = mode === 'account'
+        ? Math.min(netTotal, Math.max(0, partyBalance))
+        : Math.min(netTotal, Math.max(0, invoiceOpenDebt));
+    }
+    const refund = Math.max(0, netTotal - credit);
 
-    if (grossCell) grossCell.textContent = formatMoney(grossTotal);
-    totalCell.textContent = formatMoney(total);
-    creditCell.textContent = formatMoney(credit);
-    refundCell.textContent = formatMoney(refund);
+    if (grossEl) grossEl.textContent = formatMoney(gross);
+    if (totalEl) totalEl.textContent = formatMoney(netTotal);
+    if (creditEl) creditEl.textContent = formatMoney(credit);
+    if (refundEl) refundEl.textContent = formatMoney(refund);
+
+    if (safeWrap) {
+      safeWrap.hidden = refund <= 0;
+    }
   }
 
-  form.addEventListener('input', (event) => {
-    if (!event.target.matches('.return-qty')) return;
-    updateRow(event.target);
-    updateTotals();
+  form.addEventListener('input', (e) => {
+    if (e.target.matches('.return-qty')) update();
   });
 
-  form.querySelectorAll('.return-qty').forEach(updateRow);
-  updateTotals();
+  form.addEventListener('change', (e) => {
+    if (e.target.matches('input[name="settlement_mode"]')) update();
+  });
+
+  update();
 })();

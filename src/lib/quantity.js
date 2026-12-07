@@ -1,48 +1,35 @@
-const UNITS = {
-  piece: { label: 'قطعة', step: '1' },
-  roll: { label: 'رول', step: '1' },
-  meter: { label: 'متر', step: '0.01' }
-};
-
-function normalize(input) {
+function normalizeDigits(input) {
   return String(input ?? '')
     .replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)))
     .replace(/[۰-۹]/g, (digit) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(digit)))
-    .replace(/٫/g, '.')
     .replace(/,/g, '')
     .trim();
 }
 
-function unitLabel(unit) {
-  return UNITS[unit] ? UNITS[unit].label : '';
-}
-
-function unitStep(unit) {
-  return UNITS[unit] ? UNITS[unit].step : '1';
-}
-
-// Returns the quantity in the smallest unit: pieces/rolls, or centimeters for meters.
-function parseQuantity(unit, input) {
-  const value = normalize(input);
-
-  if (unit === 'meter') {
-    if (!/^\d+(\.\d{1,2})?$/.test(value)) return null;
-    const centimeters = Math.round(Number(value) * 100);
-    return Number.isSafeInteger(centimeters) ? centimeters : null;
-  }
-
+// Parses strictly whole integer quantities (no decimals, no values below `min`).
+function parseWholeQty(input, { min = 1 } = {}) {
+  const value = normalizeDigits(input);
   if (!/^\d+$/.test(value)) return null;
-  const quantity = Number(value);
-  return Number.isSafeInteger(quantity) ? quantity : null;
+  const qty = Number(value);
+  if (!Number.isSafeInteger(qty) || qty < min) return null;
+  return qty;
 }
 
-function formatQuantity(unit, quantity) {
-  if (unit === 'meter') {
-    const meters = quantity / 100;
-    return `${Number(meters.toFixed(2))} متر`;
+// Formats stock in dual units when a major unit is defined, e.g. "2 لفة و 35 متر (235 متر)".
+function formatStockDisplay({ stockQty, minorUnitLabel, majorUnitLabel = '', majorFactor = null }) {
+  const qty = Number.isFinite(stockQty) ? Math.trunc(stockQty) : 0;
+  const minor = minorUnitLabel || '';
+
+  if (majorUnitLabel && Number.isInteger(majorFactor) && majorFactor >= 2 && qty >= majorFactor) {
+    const majors = Math.floor(qty / majorFactor);
+    const minors = qty % majorFactor;
+    if (minors === 0) {
+      return `${majors} ${majorUnitLabel} (${qty} ${minor})`;
+    }
+    return `${majors} ${majorUnitLabel} و ${minors} ${minor} (${qty} ${minor})`;
   }
 
-  return `${quantity} ${unitLabel(unit)}`;
+  return `${qty} ${minor}`.trim();
 }
 
-module.exports = { UNITS, unitLabel, unitStep, parseQuantity, formatQuantity };
+module.exports = { normalizeDigits, parseWholeQty, formatStockDisplay };

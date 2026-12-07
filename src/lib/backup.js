@@ -120,9 +120,17 @@ function hasAnyData(database = db) {
       OR EXISTS(SELECT 1 FROM purchases)
       OR EXISTS(SELECT 1 FROM expenses)
       OR EXISTS(SELECT 1 FROM owner_cash)
+      OR EXISTS(SELECT 1 FROM safe_transfers)
       OR EXISTS(
         SELECT 1 FROM settings
-        WHERE id = 1 AND (shop_name != '' OR shop_address != '' OR shop_phone != '' OR opening_stock_done = 1)
+        WHERE id = 1 AND (
+          shop_name != ''
+          OR shop_address != ''
+          OR shop_phone != ''
+          OR opening_stock_done = 1
+          OR opening_cash_balance > 0
+          OR opening_wallet_balance > 0
+        )
       ) AS has_data
   `).get();
   return Boolean(row && row.has_data);
