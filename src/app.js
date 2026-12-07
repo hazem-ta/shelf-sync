@@ -15,6 +15,50 @@ const { getSettings } = require('./lib/settings');
 const app = express();
 
 app.disable('x-powered-by');
+
+// The app only ever serves this PC. Rejecting other Host names blocks DNS
+// rebinding, and rejecting cross-site POSTs blocks other web pages from
+// submitting forms (expenses, restore, ...) to the local server.
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost']);
+
+function hostnameOf(value) {
+  try {
+    return new URL(`http://${value}`).hostname;
+  } catch (error) {
+    return '';
+  }
+}
+
+app.use((req, res, next) => {
+  if (!LOCAL_HOSTS.has(hostnameOf(req.get('host')))) {
+    return res.status(403).send('forbidden');
+  }
+
+  if (req.method === 'POST') {
+    const origin = req.get('origin');
+    const site = req.get('sec-fetch-site');
+    let sameOrigin = true;
+
+    if (origin) {
+      try {
+        sameOrigin = new URL(origin).host === req.get('host');
+      } catch (error) {
+        sameOrigin = false;
+      }
+    }
+
+    if (!sameOrigin || (site && site !== 'same-origin' && site !== 'none')) {
+      return res.status(403).send('forbidden');
+    }
+  }
+
+  next();
+});
+
+// Lets start.vbs tell this app apart from anything else listening on the port.
+app.get('/health', (req, res) => {
+  res.set('Cache-Control', 'no-store').type('text').send('shop-app-ok');
+});
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 

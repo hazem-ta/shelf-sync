@@ -6,6 +6,7 @@ const { formatMoney, parseMoney } = require('../lib/money');
 const { unitLabel, unitStep, parseQuantity, formatQuantity } = require('../lib/quantity');
 const { todayInput, isValidDateInput, isFutureDate, displayDate } = require('../lib/date');
 const { getCustomerBalance } = require('../lib/balances');
+const { getCashBalance, insufficientCashCancelMessage } = require('../lib/totals');
 const { normalizeName } = require('../lib/names');
 
 const router = express.Router();
@@ -32,7 +33,7 @@ function getCustomers() {
           JOIN sales s ON s.id = sr.sale_id
           WHERE s.customer_id = c.id
         ), 0)
-      - COALESCE((SELECT SUM(amount) FROM customer_payments WHERE customer_id = c.id), 0) AS balance
+      - COALESCE((SELECT SUM(amount) FROM customer_payments WHERE customer_id = c.id AND cancelled_at IS NULL), 0) AS balance
     FROM customers c
     ORDER BY c.name
   `).all();
@@ -135,6 +136,7 @@ function renderSaleForm(req, res, { form, errors = [] } = {}) {
   form = {
     customer_id: '',
     sale_date: todayInput(),
+    discount: '',
     paid: '',
     note: '',
     lines: [],
@@ -179,6 +181,10 @@ function renderSaleForm(req, res, { form, errors = [] } = {}) {
                 <option value="">بدون عميل (بيع نقدي)</option>
                 ${customerOptions}
               </select>
+            </label>
+            <label>
+              الخصم (اختياري)
+              <input type="text" name="discount" inputmode="decimal" value="${escapeHtml(form.discount)}">
             </label>
             <label>
               المدفوع
@@ -233,7 +239,9 @@ function renderSaleForm(req, res, { form, errors = [] } = {}) {
           </div>
 
           <div class="invoice-totals">
-            <div>الإجمالي: <strong id="invoice-total">0.00 ج.م</strong></div>
+            <div>إجمالي الأصناف: <strong id="invoice-subtotal">0.00 ج.م</strong></div>
+            <div>الخصم: <strong id="invoice-discount">0.00 ج.م</strong></div>
+            <div>الصافي: <strong id="invoice-total">0.00 ج.م</strong></div>
             <div>المتبقي: <strong id="invoice-remaining">0.00 ج.م</strong></div>
           </div>
 
@@ -412,12 +420,19 @@ function renderCustomerPage(req, res, customer, { form = {}, errors = [], notice
       <td><div class="row-actions"><a class="link" href="/sales/${sale.id}">تفاصيل</a><a class="link" href="/sales/${sale.id}/print">طباعة</a></div></td>
     </tr>`).join('');
 
-  const paymentRows = payments.map((payment) => `
-    <tr>
+  const paymentRows = payments.map((payment) => {
+    const action = payment.cancelled_at
+      ? '<span class="badge-cancelled">ملغي</span>'
+      : `<form method="post" action="/sales/customers/${customer.id}/payments/${payment.id}/cancel" class="inline-form" onsubmit="return confirm('متأكد إنك عايز تلغي الدفعة دي؟')"><button type="submit" class="btn btn-small btn-secondary">إلغاء</button></form>`;
+
+    return `
+    <tr${payment.cancelled_at ? ' class="is-cancelled"' : ''}>
       <td>${escapeHtml(displayDate(payment.paid_at))}</td>
       <td class="money">${formatMoney(payment.amount)}</td>
       <td>${payment.note ? escapeHtml(payment.note) : '—'}</td>
-    </tr>`).join('');
+      <td>${action}</td>
+    </tr>`;
+  }).join('');
 
   res.send(renderPage({
     title: customer.name,
@@ -495,6 +510,7 @@ function renderCustomerPage(req, res, customer, { form = {}, errors = [], notice
                   <th>التاريخ</th>
                   <th>المبلغ</th>
                   <th>ملاحظة</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>${paymentRows}</tbody>
@@ -563,7 +579,13 @@ function renderPrintPage(req, res, sale) {
   </table>
 
   <div class="print-totals">
-    <div>الإجمالي: <strong>${formatMoney(sale.total)}</strong></div>
+    ${sale.discount > 0 ? `
+      <div>إجمالي الأصناف: <strong>${formatMoney(sale.total + sale.discount)}</strong></div>
+      <div>الخصم: <strong>${formatMoney(sale.discount)}</strong></div>
+      <div>الصافي: <strong>${formatMoney(sale.total)}</strong></div>
+    ` : `
+      <div>الإجمالي: <strong>${formatMoney(sale.total)}</strong></div>
+    `}
     <div>المدفوع: <strong>${formatMoney(sale.paid)}</strong></div>
     <div>المتبقي: <strong>${formatMoney(sale.total - sale.paid)}</strong></div>
   </div>
@@ -591,6 +613,7 @@ router.post('/', (req, res) => {
   const form = {
     customer_id: String(req.body.customer_id || ''),
     sale_date: String(req.body.sale_date || ''),
+    discount: String(req.body.discount ?? '').trim(),
     paid: String(req.body.paid ?? '').trim(),
     note: String(req.body.note || '').trim(),
     lines: []
@@ -659,15 +682,26 @@ router.post('/', (req, res) => {
     }
   }
 
-  const total = lines.reduce((sum, line) => sum + line.lineTotal, 0);
+  const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
+  const discount = form.discount === '' ? 0 : parseMoney(form.discount);
   const paid = form.paid === '' ? 0 : parseMoney(form.paid);
+
+  if (discount === null || discount < 0) {
+    errors.push('اكتب مبلغ الخصم صح.');
+  } else if (subtotal > 0 && discount >= subtotal) {
+    errors.push('الخصم لازم يكون أقل من إجمالي الأصناف.');
+  }
+
+  const total = discount !== null ? Math.max(0, subtotal - discount) : subtotal;
 
   if (paid === null || paid < 0) {
     errors.push('اكتب المبلغ المدفوع صح.');
-  } else if (paid > total) {
-    errors.push('المدفوع أكبر من إجمالي الفاتورة.');
-  } else if (paid < total && !customer) {
-    errors.push('اختار العميل عشان الفاتورة فيها متبقي.');
+  } else if (discount === null || subtotal === 0 || discount < subtotal) {
+    if (paid > total) {
+      errors.push(discount > 0 ? 'المدفوع أكبر من صافي الفاتورة.' : 'المدفوع أكبر من إجمالي الفاتورة.');
+    } else if (paid < total && !customer) {
+      errors.push('اختار العميل عشان الفاتورة فيها متبقي.');
+    }
   }
 
   if (errors.length) {
@@ -677,9 +711,9 @@ router.post('/', (req, res) => {
   const createSale = db.transaction(() => {
     const invoiceNo = nextInvoiceSerial();
     const result = db.prepare(`
-      INSERT INTO sales (customer_id, invoice_no, sale_date, total, paid, note)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(customer ? customer.id : null, invoiceNo, form.sale_date, total, paid, form.note);
+      INSERT INTO sales (customer_id, invoice_no, sale_date, total, discount, paid, note)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(customer ? customer.id : null, invoiceNo, form.sale_date, total, discount, paid, form.note);
 
     const saleId = Number(result.lastInsertRowid);
     const updateStock = db.prepare(`
@@ -745,7 +779,7 @@ router.post('/customers', (req, res) => {
   if (form.name.length > 120) errors.push('اسم العميل طويل جدًا.');
   if (form.phone.length > 40) errors.push('رقم الموبايل طويل جدًا.');
   if (form.name && findCustomerByName(form.name)) {
-    errors.push('الاسم ده موجود بالفعل. اختار العميل من القائمة أو اكتب اسم مختلف.');
+    errors.push('الاسم ده موجود بالفعل. لو ده شخص تاني ضيف لقب يميزه (زي: محمد السباك).');
   }
 
   if (errors.length) {
@@ -777,7 +811,9 @@ router.get('/customers/:id', (req, res, next) => {
   const customer = getCustomer(req.params.id);
   if (!customer) return next();
 
-  const notice = req.query.paid === '1' ? 'اتسجلت الدفعة.' : '';
+  const notice = req.query.paid === '1'
+    ? 'اتسجلت الدفعة.'
+    : (req.query.cancelled === '1' ? 'اتلغت الدفعة.' : '');
   renderCustomerPage(req, res, customer, { notice });
 });
 
@@ -826,6 +862,71 @@ router.post('/customers/:id/payments', (req, res, next) => {
   }
 
   res.redirect(`/sales/customers/${customer.id}?paid=1`);
+});
+
+router.post('/customers/:id/payments/:paymentId/cancel', (req, res, next) => {
+  const customer = getCustomer(req.params.id);
+  if (!customer) return next();
+
+  const paymentId = Number(req.params.paymentId);
+  if (!Number.isInteger(paymentId)) return next();
+
+  const payment = db.prepare('SELECT * FROM customer_payments WHERE id = ? AND customer_id = ?')
+    .get(paymentId, customer.id);
+  if (!payment) return next();
+
+  const errors = [];
+
+  if (payment.cancelled_at !== null) {
+    errors.push('الدفعة دي ملغية بالفعل.');
+  } else {
+    const cashBalance = getCashBalance();
+    if (payment.amount > cashBalance) {
+      errors.push(insufficientCashCancelMessage(cashBalance, payment.amount));
+    }
+  }
+
+  if (errors.length) {
+    return renderCustomerPage(req, res, customer, { errors });
+  }
+
+  const cancelPayment = db.transaction(() => {
+    const current = db.prepare('SELECT * FROM customer_payments WHERE id = ? AND customer_id = ?')
+      .get(paymentId, customer.id);
+    if (!current || current.cancelled_at !== null) {
+      const error = new Error('already_cancelled');
+      error.userMessage = 'الدفعة دي ملغية بالفعل.';
+      throw error;
+    }
+
+    const currentCash = getCashBalance();
+    if (current.amount > currentCash) {
+      const error = new Error('insufficient_cash');
+      error.userMessage = insufficientCashCancelMessage(currentCash, current.amount);
+      throw error;
+    }
+
+    const result = db.prepare(`
+      UPDATE customer_payments
+      SET cancelled_at = datetime('now', 'localtime')
+      WHERE id = ? AND customer_id = ? AND cancelled_at IS NULL
+    `).run(paymentId, customer.id);
+
+    if (result.changes !== 1) {
+      const error = new Error('already_cancelled');
+      error.userMessage = 'الدفعة دي ملغية بالفعل.';
+      throw error;
+    }
+  });
+
+  try {
+    cancelPayment();
+  } catch (error) {
+    if (!error.userMessage) throw error;
+    return renderCustomerPage(req, res, customer, { errors: [error.userMessage] });
+  }
+
+  res.redirect(`/sales/customers/${customer.id}?cancelled=1`);
 });
 
 router.get('/:id/print', (req, res, next) => {
@@ -907,7 +1008,13 @@ router.get('/:id', (req, res, next) => {
 
       <section class="card">
         <div class="info-grid">
-          <div><span class="muted-small">إجمالي الفاتورة</span><strong class="money">${formatMoney(sale.total)}</strong></div>
+          ${sale.discount > 0 ? `
+            <div><span class="muted-small">إجمالي الأصناف</span><strong class="money">${formatMoney(sale.total + sale.discount)}</strong></div>
+            <div><span class="muted-small">الخصم</span><strong class="money">${formatMoney(sale.discount)}</strong></div>
+            <div><span class="muted-small">صافي الفاتورة</span><strong class="money">${formatMoney(sale.total)}</strong></div>
+          ` : `
+            <div><span class="muted-small">إجمالي الفاتورة</span><strong class="money">${formatMoney(sale.total)}</strong></div>
+          `}
           <div><span class="muted-small">المدفوع</span><strong class="money">${formatMoney(sale.paid)}</strong></div>
           <div><span class="muted-small">المتبقي قبل المرتجع</span><strong class="money">${formatMoney(sale.total - sale.paid)}</strong></div>
         </div>

@@ -1,8 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
+const { dataDir } = require('./lib/paths');
 
-const dataDir = path.join(__dirname, '..', 'data');
 const migrationsDir = path.join(__dirname, 'migrations');
 const dbPath = path.join(dataDir, 'shop.db');
 const pendingRestorePath = path.join(dataDir, 'restore-pending.db');

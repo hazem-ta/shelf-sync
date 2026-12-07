@@ -6,6 +6,7 @@ const { formatMoney, moneyInput, parseMoney } = require('../lib/money');
 const { unitLabel, unitStep, parseQuantity, formatQuantity } = require('../lib/quantity');
 const { todayInput, isValidDateInput, isFutureDate, displayDate } = require('../lib/date');
 const { getSupplierBalance } = require('../lib/balances');
+const { getCashBalance, insufficientCashMessage } = require('../lib/totals');
 const { normalizeName } = require('../lib/names');
 
 const router = express.Router();
@@ -26,7 +27,7 @@ function getSuppliers() {
   return db.prepare(`
     SELECT s.id, s.name, s.phone,
       COALESCE((SELECT SUM(total - paid) FROM purchases WHERE supplier_id = s.id), 0)
-      - COALESCE((SELECT SUM(amount) FROM supplier_payments WHERE supplier_id = s.id), 0)
+      - COALESCE((SELECT SUM(amount) FROM supplier_payments WHERE supplier_id = s.id AND cancelled_at IS NULL), 0)
       - COALESCE((
           SELECT SUM(pr.credit)
           FROM purchase_returns pr
@@ -132,12 +133,19 @@ function renderSupplierPage(req, res, supplier, { form = {}, errors = [], notice
       <td><a class="link" href="/purchases/${purchase.id}">تفاصيل</a></td>
     </tr>`).join('');
 
-  const paymentRows = payments.map((payment) => `
-    <tr>
+  const paymentRows = payments.map((payment) => {
+    const action = payment.cancelled_at
+      ? '<span class="badge-cancelled">ملغي</span>'
+      : `<form method="post" action="/purchases/suppliers/${supplier.id}/payments/${payment.id}/cancel" class="inline-form" onsubmit="return confirm('متأكد إنك عايز تلغي الدفعة دي؟')"><button type="submit" class="btn btn-small btn-secondary">إلغاء</button></form>`;
+
+    return `
+    <tr${payment.cancelled_at ? ' class="is-cancelled"' : ''}>
       <td>${escapeHtml(displayDate(payment.paid_at))}</td>
       <td class="money">${formatMoney(payment.amount)}</td>
       <td>${payment.note ? escapeHtml(payment.note) : '—'}</td>
-    </tr>`).join('');
+      <td>${action}</td>
+    </tr>`;
+  }).join('');
 
   res.send(renderPage({
     title: supplier.name,
@@ -215,6 +223,7 @@ function renderSupplierPage(req, res, supplier, { form = {}, errors = [], notice
                   <th>التاريخ</th>
                   <th>المبلغ</th>
                   <th>ملاحظة</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>${paymentRows}</tbody>
@@ -552,10 +561,13 @@ router.post('/', (req, res) => {
   const total = lines.reduce((sum, line) => sum + line.lineTotal, 0);
   const paid = form.paid === '' ? 0 : parseMoney(form.paid);
 
-  if (paid === null) {
+  if (paid === null || paid < 0) {
     errors.push('اكتب المبلغ المدفوع صح.');
   } else if (paid > total) {
     errors.push('المدفوع أكبر من إجمالي الفاتورة.');
+  } else if (paid > 0) {
+    const cashBalance = getCashBalance();
+    if (paid > cashBalance) errors.push(insufficientCashMessage(cashBalance));
   }
 
   if (errors.length) {
@@ -563,6 +575,15 @@ router.post('/', (req, res) => {
   }
 
   const createPurchase = db.transaction(() => {
+    if (paid > 0) {
+      const currentCash = getCashBalance();
+      if (paid > currentCash) {
+        const error = new Error('insufficient_cash');
+        error.userMessage = insufficientCashMessage(currentCash);
+        throw error;
+      }
+    }
+
     const result = db.prepare(`
       INSERT INTO purchases (supplier_id, invoice_no, purchase_date, total, paid, note)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -587,8 +608,13 @@ router.post('/', (req, res) => {
     return purchaseId;
   });
 
-  const purchaseId = createPurchase();
-  res.redirect(`/purchases/${purchaseId}?saved=1`);
+  try {
+    const purchaseId = createPurchase();
+    res.redirect(`/purchases/${purchaseId}?saved=1`);
+  } catch (error) {
+    if (!error.userMessage) throw error;
+    return renderPurchaseForm(req, res, { form, errors: [error.userMessage] });
+  }
 });
 
 router.get('/suppliers', (req, res) => {
@@ -607,7 +633,7 @@ router.post('/suppliers', (req, res) => {
   if (form.name.length > 120) errors.push('اسم المورد طويل جدًا.');
   if (form.phone.length > 40) errors.push('رقم الموبايل طويل جدًا.');
   if (form.name && findSupplierByName(form.name)) {
-    errors.push('الاسم ده موجود بالفعل. اختار المورد من القائمة أو اكتب اسم مختلف.');
+    errors.push('الاسم ده موجود بالفعل. لو ده شخص تاني ضيف لقب يميزه (زي: محمد السباك).');
   }
 
   if (errors.length) {
@@ -639,7 +665,9 @@ router.get('/suppliers/:id', (req, res, next) => {
   const supplier = getSupplier(req.params.id);
   if (!supplier) return next();
 
-  const notice = req.query.paid === '1' ? 'اتسجلت الدفعة.' : '';
+  const notice = req.query.paid === '1'
+    ? 'اتسجلت الدفعة.'
+    : (req.query.cancelled === '1' ? 'اتلغت الدفعة.' : '');
   renderSupplierPage(req, res, supplier, { notice });
 });
 
@@ -661,6 +689,10 @@ router.post('/suppliers/:id/payments', (req, res, next) => {
   if (isFutureDate(form.paid_at)) errors.push('تاريخ الدفعة مش ممكن يكون في المستقبل.');
   if (form.note.length > 300) errors.push('الملاحظة طويلة جدًا.');
   if (amount !== null && amount > balance) errors.push('المبلغ أكبر من المتبقي للمورد.');
+  if (amount !== null && amount > 0) {
+    const cashBalance = getCashBalance();
+    if (amount > cashBalance) errors.push(insufficientCashMessage(cashBalance));
+  }
 
   if (errors.length) {
     return renderSupplierPage(req, res, supplier, { form, errors });
@@ -671,6 +703,13 @@ router.post('/suppliers/:id/payments', (req, res, next) => {
     if (amount > currentBalance) {
       const error = new Error('amount_too_high');
       error.userMessage = 'المبلغ أكبر من المتبقي للمورد.';
+      throw error;
+    }
+
+    const currentCash = getCashBalance();
+    if (amount > currentCash) {
+      const error = new Error('insufficient_cash');
+      error.userMessage = insufficientCashMessage(currentCash);
       throw error;
     }
 
@@ -688,6 +727,45 @@ router.post('/suppliers/:id/payments', (req, res, next) => {
   }
 
   res.redirect(`/purchases/suppliers/${supplier.id}?paid=1`);
+});
+
+router.post('/suppliers/:id/payments/:paymentId/cancel', (req, res, next) => {
+  const supplier = getSupplier(req.params.id);
+  if (!supplier) return next();
+
+  const paymentId = Number(req.params.paymentId);
+  if (!Number.isInteger(paymentId)) return next();
+
+  const payment = db.prepare('SELECT * FROM supplier_payments WHERE id = ? AND supplier_id = ?')
+    .get(paymentId, supplier.id);
+  if (!payment) return next();
+
+  if (payment.cancelled_at !== null) {
+    return renderSupplierPage(req, res, supplier, { errors: ['الدفعة دي ملغية بالفعل.'] });
+  }
+
+  const cancelPayment = db.transaction(() => {
+    const result = db.prepare(`
+      UPDATE supplier_payments
+      SET cancelled_at = datetime('now', 'localtime')
+      WHERE id = ? AND supplier_id = ? AND cancelled_at IS NULL
+    `).run(paymentId, supplier.id);
+
+    if (result.changes !== 1) {
+      const error = new Error('already_cancelled');
+      error.userMessage = 'الدفعة دي ملغية بالفعل.';
+      throw error;
+    }
+  });
+
+  try {
+    cancelPayment();
+  } catch (error) {
+    if (!error.userMessage) throw error;
+    return renderSupplierPage(req, res, supplier, { errors: [error.userMessage] });
+  }
+
+  res.redirect(`/purchases/suppliers/${supplier.id}?cancelled=1`);
 });
 
 router.get('/:id', (req, res, next) => {

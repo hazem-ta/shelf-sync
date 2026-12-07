@@ -32,8 +32,21 @@ function getProfit(from, to) {
     salesProfit += item.line_total - cost;
   }
 
+  const salesDiscount = sumBetween(
+    'SELECT COALESCE(SUM(discount), 0) AS value FROM sales WHERE sale_date BETWEEN ? AND ?',
+    from,
+    to
+  );
+  salesProfit -= salesDiscount;
+
+  const returnsTotal = sumBetween(
+    'SELECT COALESCE(SUM(total), 0) AS value FROM sale_returns WHERE return_date BETWEEN ? AND ?',
+    from,
+    to
+  );
+
   const returnItems = db.prepare(`
-    SELECT sri.qty, sri.line_total, si.unit_cost, p.unit
+    SELECT sri.qty, si.unit_cost, p.unit
     FROM sale_return_items sri
     JOIN sale_returns sr ON sr.id = sri.return_id
     JOIN sale_items si ON si.id = sri.sale_item_id
@@ -41,17 +54,17 @@ function getProfit(from, to) {
     WHERE sr.return_date BETWEEN ? AND ?
   `).all(from, to);
 
-  let returnsProfit = 0;
+  let returnsCost = 0;
 
   for (const item of returnItems) {
     const cost = item.unit === 'meter'
       ? Math.round((item.qty * item.unit_cost) / 100)
       : item.qty * item.unit_cost;
 
-    returnsProfit += item.line_total - cost;
+    returnsCost += cost;
   }
 
-  return salesProfit - returnsProfit;
+  return salesProfit - (returnsTotal - returnsCost);
 }
 
 function moneyClass(value) {
@@ -64,6 +77,11 @@ function renderReportsPage(req, res, { from = '', to = '', errors = [] } = {}) {
 
   const salesTotal = sumBetween(
     'SELECT COALESCE(SUM(total), 0) AS value FROM sales WHERE sale_date BETWEEN ? AND ?',
+    fromDate,
+    toDate
+  );
+  const salesDiscountTotal = sumBetween(
+    'SELECT COALESCE(SUM(discount), 0) AS value FROM sales WHERE sale_date BETWEEN ? AND ?',
     fromDate,
     toDate
   );
@@ -83,17 +101,17 @@ function renderReportsPage(req, res, { from = '', to = '', errors = [] } = {}) {
     toDate
   );
   const expensesTotal = sumBetween(
-    'SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE expense_date BETWEEN ? AND ?',
+    'SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE cancelled_at IS NULL AND expense_date BETWEEN ? AND ?',
     fromDate,
     toDate
   );
   const ownerOutTotal = sumBetween(
-    "SELECT COALESCE(SUM(amount), 0) AS value FROM owner_cash WHERE kind = 'out' AND moved_at BETWEEN ? AND ?",
+    "SELECT COALESCE(SUM(amount), 0) AS value FROM owner_cash WHERE kind = 'out' AND cancelled_at IS NULL AND moved_at BETWEEN ? AND ?",
     fromDate,
     toDate
   );
   const ownerInTotal = sumBetween(
-    "SELECT COALESCE(SUM(amount), 0) AS value FROM owner_cash WHERE kind = 'in' AND moved_at BETWEEN ? AND ?",
+    "SELECT COALESCE(SUM(amount), 0) AS value FROM owner_cash WHERE kind = 'in' AND cancelled_at IS NULL AND moved_at BETWEEN ? AND ?",
     fromDate,
     toDate
   );
@@ -134,12 +152,14 @@ function renderReportsPage(req, res, { from = '', to = '', errors = [] } = {}) {
       </div>
     </section>
 
-    <p class="muted-small report-note">الربح البسيط = البيع بعد المرتجع − تكلفة الشراء وقت البيع. مش بيحسب المصروفات ولا السحب الشخصي.</p>
+    <p class="muted-small report-note">الربح البسيط = البيع بعد الخصم والمرتجع − تكلفة الشراء وقت البيع. مش بيحسب المصروفات ولا السحب الشخصي.</p>
 
     <div class="report-grid">
       <section class="card">
         <div class="card-head"><h2>المبيعات</h2></div>
         <div class="stat-list">
+          <div class="stat-row"><span>إجمالي قبل الخصم</span><strong class="money">${formatMoney(salesTotal + salesDiscountTotal)}</strong></div>
+          <div class="stat-row"><span>خصومات البيع</span><strong class="money">${formatMoney(salesDiscountTotal)}</strong></div>
           <div class="stat-row"><span>إجمالي فواتير البيع</span><strong class="money">${formatMoney(salesTotal)}</strong></div>
           <div class="stat-row"><span>مرتجعات البيع</span><strong class="money">${formatMoney(saleReturnsTotal)}</strong></div>
           <div class="stat-row is-total"><span>صافي البيع</span><strong class="money">${formatMoney(netSales)}</strong></div>

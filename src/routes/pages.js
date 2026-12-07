@@ -5,8 +5,22 @@ const { escapeHtml } = require('../lib/html');
 const { formatDate } = require('../lib/date');
 const { formatMoney } = require('../lib/money');
 const { getCashBalance, getInventoryValue, getCustomerDebtTotal, getSupplierDebtTotal } = require('../lib/totals');
+const { getBackupReminder } = require('../lib/backup');
 
 const router = express.Router();
+
+function renderBackupReminder(reminder) {
+  if (!reminder) return '';
+
+  const text = reminder.kind === 'old'
+    ? `آخر نسخة احتياطية من ${reminder.days <= 10 ? `${reminder.days} أيام` : `${reminder.days} يوم`}.`
+    : 'لسه ما عملتش نسخة احتياطية.';
+
+  return `
+      <div class="alert-warning" role="status">
+        ${text} <a class="link" href="/backup">اعمل نسخة على الفلاشة دلوقتي</a>.
+      </div>`;
+}
 
 const ICONS = {
   sales: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-3-2-2 2-2-2-2 2-2-2-3 2V4a1 1 0 0 1 1-1Z"/><path d="M9 8h6"/><path d="M9 12h6"/></svg>',
@@ -34,6 +48,7 @@ router.get('/', (req, res) => {
     ? `أهلاً بيك في ${escapeHtml(settings.shop_name)}`
     : 'أهلاً بيك';
   const cashBalance = getCashBalance();
+  const backupReminder = renderBackupReminder(getBackupReminder());
 
   const cards = HOME_CARDS.map((card) => `
     <a class="home-card" href="${card.href}">
@@ -49,7 +64,7 @@ router.get('/', (req, res) => {
     title: 'الرئيسية',
     active: '/',
     settings,
-    content: `
+    content: `${backupReminder}
       <section class="home-hero" aria-labelledby="home-greeting">
         <div class="home-hero-copy">
           <span class="home-hero-eyebrow">لوحة التحكم</span>

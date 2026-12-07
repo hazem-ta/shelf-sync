@@ -21,6 +21,14 @@ function getProduct(id) {
   return db.prepare('SELECT * FROM products WHERE id = ?').get(productId);
 }
 
+function isProductStockLocked(productId) {
+  const row = db.prepare(`
+    SELECT EXISTS(SELECT 1 FROM sale_items WHERE product_id = ?)
+      OR EXISTS(SELECT 1 FROM purchase_items WHERE product_id = ?) AS used
+  `).get(productId, productId);
+  return Boolean(row && row.used);
+}
+
 function getProducts() {
   return db.prepare('SELECT * FROM products ORDER BY id DESC').all();
 }
@@ -136,7 +144,7 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '' } = 
   }));
 }
 
-function renderEditPage(req, res, product, { form, errors = [] } = {}) {
+function renderEditPage(req, res, product, { form, errors = [], stockLocked = isProductStockLocked(product.id) } = {}) {
   res.send(renderPage({
     title: 'تعديل منتج',
     active: '/products',
@@ -157,10 +165,11 @@ function renderEditPage(req, res, product, { form, errors = [] } = {}) {
             اسم المنتج
             <input type="text" name="name" maxlength="120" value="${escapeHtml(form.name)}" required>
           </label>
+          ${stockLocked ? '' : `
           <label>
             الكمية الحالية
             <input type="text" name="stock_qty" inputmode="decimal" value="${escapeHtml(form.stock_qty)}" required>
-          </label>
+          </label>`}
           <label>
             سعر الشراء للوحدة
             <input type="text" name="purchase_price" inputmode="decimal" value="${escapeHtml(form.purchase_price)}" required>
@@ -174,6 +183,7 @@ function renderEditPage(req, res, product, { form, errors = [] } = {}) {
             <div><span class="muted-small">وحدة البيع</span><strong>${unitLabel(product.unit)}</strong></div>
             <div><span class="muted-small">المخزون الحالي</span><strong>${formatQuantity(product.unit, product.stock_qty)}</strong></div>
           </div>
+          ${stockLocked ? '<div class="muted-small">الكمية بتتغير من فواتير البيع والشراء والمرتجعات بس.</div>' : ''}
 
           <div class="form-actions">
             <button type="submit" class="btn">حفظ التعديل</button>
@@ -336,7 +346,9 @@ router.get('/:id/edit', (req, res, next) => {
   const product = getProduct(req.params.id);
   if (!product) return next();
 
+  const stockLocked = isProductStockLocked(product.id);
   renderEditPage(req, res, product, {
+    stockLocked,
     form: {
       name: product.name,
       sale_price: moneyInput(product.sale_price),
@@ -350,6 +362,7 @@ router.post('/:id/edit', (req, res, next) => {
   const product = getProduct(req.params.id);
   if (!product) return next();
 
+  const stockLocked = isProductStockLocked(product.id);
   const form = {
     name: String(req.body.name || '').trim(),
     sale_price: String(req.body.sale_price || '').trim(),
@@ -367,8 +380,8 @@ router.post('/:id/edit', (req, res, next) => {
   const salePrice = parseMoney(form.sale_price);
   if (salePrice === null || salePrice <= 0) errors.push('اكتب سعر بيع صحيح أكبر من صفر.');
 
-  const stockQty = parseQuantity(product.unit, form.stock_qty);
-  if (form.stock_qty === '' || stockQty === null || stockQty < 0) {
+  const stockQty = stockLocked ? product.stock_qty : parseQuantity(product.unit, form.stock_qty);
+  if (!stockLocked && (form.stock_qty === '' || stockQty === null || stockQty < 0)) {
     errors.push('اكتب كمية صحيحة.');
   }
 
@@ -378,14 +391,27 @@ router.post('/:id/edit', (req, res, next) => {
   }
 
   if (errors.length) {
-    return renderEditPage(req, res, product, { form, errors });
+    return renderEditPage(req, res, product, { form, errors, stockLocked });
   }
 
-  db.prepare(`
-    UPDATE products
-    SET name = ?, sale_price = ?, stock_qty = ?, last_purchase_price = ?
-    WHERE id = ?
-  `).run(form.name, salePrice, stockQty, purchasePrice, product.id);
+  const updateProduct = db.transaction(() => {
+    if (isProductStockLocked(product.id)) {
+      db.prepare(`
+        UPDATE products
+        SET name = ?, sale_price = ?, last_purchase_price = ?
+        WHERE id = ?
+      `).run(form.name, salePrice, purchasePrice, product.id);
+      return;
+    }
+
+    db.prepare(`
+      UPDATE products
+      SET name = ?, sale_price = ?, stock_qty = ?, last_purchase_price = ?
+      WHERE id = ?
+    `).run(form.name, salePrice, stockQty, purchasePrice, product.id);
+  });
+
+  updateProduct();
 
   res.redirect('/products?updated=1');
 });

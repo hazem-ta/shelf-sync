@@ -1,17 +1,26 @@
 const db = require('../db');
+const { formatMoney } = require('./money');
 const { getCustomerBalance, getSupplierBalance } = require('./balances');
+
+function insufficientCashMessage(cashBalance) {
+  return `الخزنة فيها ${formatMoney(cashBalance)} بس. لو دفعت من جيبك سجّل «فلوس من صاحب المحل» الأول.`;
+}
+
+function insufficientCashCancelMessage(cashBalance, amount) {
+  return `مينفعش الإلغاء لأن الخزنة فيها ${formatMoney(cashBalance)} بس، ومبلغ العملية ${formatMoney(amount)}.`;
+}
 
 function getCashBalance() {
   const row = db.prepare(`
     SELECT
       COALESCE((SELECT SUM(paid) FROM sales), 0)
-      + COALESCE((SELECT SUM(amount) FROM customer_payments), 0)
-      + COALESCE((SELECT SUM(amount) FROM owner_cash WHERE kind = 'in'), 0)
+      + COALESCE((SELECT SUM(amount) FROM customer_payments WHERE cancelled_at IS NULL), 0)
+      + COALESCE((SELECT SUM(amount) FROM owner_cash WHERE kind = 'in' AND cancelled_at IS NULL), 0)
       + COALESCE((SELECT SUM(refund) FROM purchase_returns), 0)
       - COALESCE((SELECT SUM(paid) FROM purchases), 0)
-      - COALESCE((SELECT SUM(amount) FROM supplier_payments), 0)
-      - COALESCE((SELECT SUM(amount) FROM expenses), 0)
-      - COALESCE((SELECT SUM(amount) FROM owner_cash WHERE kind = 'out'), 0)
+      - COALESCE((SELECT SUM(amount) FROM supplier_payments WHERE cancelled_at IS NULL), 0)
+      - COALESCE((SELECT SUM(amount) FROM expenses WHERE cancelled_at IS NULL), 0)
+      - COALESCE((SELECT SUM(amount) FROM owner_cash WHERE kind = 'out' AND cancelled_at IS NULL), 0)
       - COALESCE((SELECT SUM(refund) FROM sale_returns), 0) AS balance
   `).get();
 
@@ -40,4 +49,11 @@ function getSupplierDebtTotal() {
     .reduce((sum, supplier) => sum + Math.max(getSupplierBalance(supplier.id), 0), 0);
 }
 
-module.exports = { getCashBalance, getInventoryValue, getCustomerDebtTotal, getSupplierDebtTotal };
+module.exports = {
+  getCashBalance,
+  getInventoryValue,
+  getCustomerDebtTotal,
+  getSupplierDebtTotal,
+  insufficientCashMessage,
+  insufficientCashCancelMessage
+};

@@ -7,18 +7,20 @@ const Database = require('better-sqlite3');
 const db = require('../db');
 const { renderPage, renderErrors } = require('../lib/layout');
 const { escapeHtml } = require('../lib/html');
+const { dataDir } = require('../lib/paths');
+const {
+  BACKUP_PATTERN,
+  localStamp,
+  localDisplay,
+  readInfo,
+  writeInfo,
+  getBackupDir,
+  backupLabel
+} = require('../lib/backup');
 
 const router = express.Router();
 
-const dataDir = path.join(__dirname, '..', '..', 'data');
 const pendingPath = path.join(dataDir, 'restore-pending.db');
-const infoPath = path.join(dataDir, 'backup-info.json');
-const defaultBackupDir = path.join(os.homedir(), 'Documents', 'Shop Backups');
-const BACKUP_PATTERN = /^shop-backup-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(-\d+)?\.db$/;
-
-function pad(value) {
-  return String(value).padStart(2, '0');
-}
 
 function removeIfExists(filePath) {
   try {
@@ -26,16 +28,6 @@ function removeIfExists(filePath) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-}
-
-function localStamp() {
-  const now = new Date();
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-}
-
-function localDisplay() {
-  const now = new Date();
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
 }
 
 function driveRoot(letter) {
@@ -59,29 +51,6 @@ function listDrives() {
   return drives;
 }
 
-function readInfo() {
-  try {
-    const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
-    if (info && typeof info === 'object') return info;
-  } catch (error) {
-    // No backup settings have been saved yet.
-  }
-
-  return null;
-}
-
-function writeInfo(patch) {
-  const current = readInfo() || {};
-  fs.writeFileSync(infoPath, JSON.stringify({ ...current, ...patch }, null, 2));
-}
-
-function getBackupDir() {
-  const info = readInfo();
-  return info && typeof info.dir === 'string' && info.dir.trim()
-    ? info.dir
-    : defaultBackupDir;
-}
-
 function listBackupsIn(dir) {
   try {
     return fs.readdirSync(dir)
@@ -95,11 +64,6 @@ function listBackupsIn(dir) {
   } catch (error) {
     return [];
   }
-}
-
-function backupLabel(name) {
-  const match = name.match(/^shop-backup-(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})/);
-  return match ? `${match[1]} ${match[2]}:${match[3]}` : name;
 }
 
 // "2026-12-06 07:15" reads backwards in an RTL paragraph, so use words.
@@ -508,7 +472,7 @@ function renderBackupPage(req, res, { errors = [], notice = '' } = {}) {
   const restoreRows = restoreGroups.map((group) => group.files.map((file) => `
     <tr>
       <td>${escapeHtml(group.dir)}</td>
-      <td>${backupLabel(file.name)}</td>
+      <td>${escapeHtml(backupLabel(file.name))}</td>
       <td>${formatSize(file.size)}</td>
       <td><a class="link" href="/backup/restore?dir=${encodeURIComponent(group.dir)}&file=${encodeURIComponent(file.name)}">استعادة</a></td>
     </tr>`).join('')).join('');

@@ -6,6 +6,7 @@ const { formatMoney } = require('../lib/money');
 const { unitLabel, unitStep, parseQuantity, formatQuantity } = require('../lib/quantity');
 const { todayInput, isValidDateInput, isFutureDate, displayDate } = require('../lib/date');
 const { getCustomerBalance, getSupplierBalance } = require('../lib/balances');
+const { getCashBalance, insufficientCashMessage } = require('../lib/totals');
 
 const router = express.Router();
 
@@ -47,7 +48,12 @@ function getSaleItems(saleId) {
         SELECT SUM(sri.qty)
         FROM sale_return_items sri
         WHERE sri.sale_item_id = si.id
-      ), 0) AS returned_qty
+      ), 0) AS returned_qty,
+      COALESCE((
+        SELECT SUM(sri.line_total)
+        FROM sale_return_items sri
+        WHERE sri.sale_item_id = si.id
+      ), 0) AS returned_line_total
     FROM sale_items si
     JOIN products pr ON pr.id = si.product_id
     WHERE si.sale_id = ?
@@ -62,7 +68,12 @@ function getPurchaseItems(purchaseId) {
         SELECT SUM(pri.qty)
         FROM purchase_return_items pri
         WHERE pri.purchase_item_id = pi.id
-      ), 0) AS returned_qty
+      ), 0) AS returned_qty,
+      COALESCE((
+        SELECT SUM(pri.line_total)
+        FROM purchase_return_items pri
+        WHERE pri.purchase_item_id = pi.id
+      ), 0) AS returned_line_total
     FROM purchase_items pi
     JOIN products pr ON pr.id = pi.product_id
     WHERE pi.purchase_id = ?
@@ -75,6 +86,37 @@ function lineTotalFor(unit, quantity, price) {
   return unit === 'meter'
     ? Math.round((quantity * price) / 100)
     : quantity * price;
+}
+
+function returnLineTotalFor(item, quantity) {
+  const remainingQty = item.qty - item.returned_qty;
+  const remainingTotal = Math.max(0, item.line_total - item.returned_line_total);
+
+  if (quantity === remainingQty) {
+    return remainingTotal;
+  }
+
+  const raw = lineTotalFor(item.unit, quantity, item.unit_price);
+  return Math.min(raw, remainingTotal);
+}
+
+function getReturnedSaleTotal(saleId) {
+  const row = db.prepare('SELECT COALESCE(SUM(total), 0) AS value FROM sale_returns WHERE sale_id = ?').get(saleId);
+  return row ? row.value : 0;
+}
+
+function saleReturnTotalFor(sale, grossTotal, returnedSaleTotal) {
+  const remainingSaleTotal = Math.max(0, sale.total - returnedSaleTotal);
+
+  if (sale.discount <= 0) {
+    return Math.min(grossTotal, remainingSaleTotal);
+  }
+
+  const subtotal = sale.total + sale.discount;
+  if (subtotal <= 0) return 0;
+
+  const proportional = Math.round((grossTotal * sale.total) / subtotal);
+  return Math.min(proportional, remainingSaleTotal);
 }
 
 function saleOptions(sales, selectedId) {
@@ -279,6 +321,9 @@ function renderSaleReturnPage(req, res, { saleId = null, form = {}, errors = [] 
     const items = getSaleItems(selectedSale.id);
     const remainingItems = items.filter((item) => item.qty > item.returned_qty);
     const balance = selectedSale.customer_id ? getCustomerBalance(selectedSale.customer_id) : 0;
+    const returnedSaleTotal = getReturnedSaleTotal(selectedSale.id);
+    const remainingSaleTotal = Math.max(0, selectedSale.total - returnedSaleTotal);
+    const saleSubtotal = selectedSale.total + selectedSale.discount;
 
     if (!remainingItems.length) {
       details = `
@@ -289,9 +334,10 @@ function renderSaleReturnPage(req, res, { saleId = null, form = {}, errors = [] 
     } else {
       const rows = items.map((item) => {
         const remaining = item.qty - item.returned_qty;
+        const remainingTotal = Math.max(0, item.line_total - item.returned_line_total);
         const max = item.unit === 'meter' ? remaining / 100 : remaining;
         const input = remaining > 0
-          ? `<input type="number" name="qty_${item.id}" class="return-qty" min="0" step="${unitStep(item.unit)}" max="${max}" data-unit="${item.unit}" data-price="${item.unit_price}" value="${escapeHtml(form.qty[item.id] ?? '')}">`
+          ? `<input type="number" name="qty_${item.id}" class="return-qty" min="0" step="${unitStep(item.unit)}" max="${max}" data-unit="${item.unit}" data-price="${item.unit_price}" data-remaining-qty="${remaining}" data-remaining-total="${remainingTotal}" value="${escapeHtml(form.qty[item.id] ?? '')}">`
           : '<span class="muted-small">تم ارتجاعه بالكامل</span>';
 
         return `<tr>
@@ -312,7 +358,13 @@ function renderSaleReturnPage(req, res, { saleId = null, form = {}, errors = [] 
             <div><span class="muted-small">رقم الفاتورة</span><strong>${escapeHtml(selectedSale.invoice_no)}</strong></div>
             <div><span class="muted-small">التاريخ</span><strong>${escapeHtml(displayDate(selectedSale.sale_date))}</strong></div>
             <div><span class="muted-small">العميل</span><strong>${selectedSale.customer_name ? escapeHtml(selectedSale.customer_name) : 'بيع نقدي'}</strong></div>
-            <div><span class="muted-small">إجمالي الفاتورة</span><strong class="money">${formatMoney(selectedSale.total)}</strong></div>
+            ${selectedSale.discount > 0 ? `
+              <div><span class="muted-small">إجمالي الأصناف</span><strong class="money">${formatMoney(saleSubtotal)}</strong></div>
+              <div><span class="muted-small">الخصم</span><strong class="money">${formatMoney(selectedSale.discount)}</strong></div>
+              <div><span class="muted-small">صافي الفاتورة</span><strong class="money">${formatMoney(selectedSale.total)}</strong></div>
+            ` : `
+              <div><span class="muted-small">إجمالي الفاتورة</span><strong class="money">${formatMoney(selectedSale.total)}</strong></div>
+            `}
             <div><span class="muted-small">المدفوع</span><strong class="money">${formatMoney(selectedSale.paid)}</strong></div>
             <div><span class="muted-small">المتبقي على العميل</span><strong class="money">${formatMoney(balance)}</strong></div>
           </div>
@@ -320,10 +372,10 @@ function renderSaleReturnPage(req, res, { saleId = null, form = {}, errors = [] 
 
         <section class="card">
           <div class="alert-warning">
-            المرتجع هيتخصم من متبقي العميل الأول، والباقي هيرجع كاش.
+            المرتجع هيتخصم من متبقي العميل الأول، والباقي هيرجع كاش.${selectedSale.discount > 0 ? ' الفاتورة دي عليها خصم، فالمرتجع بيتحسب بنسبة الصافي بعد الخصم.' : ''}
           </div>
 
-          <form method="post" action="/returns/sales" id="return-form" class="form" data-balance="${balance}">
+          <form method="post" action="/returns/sales" id="return-form" class="form" data-balance="${balance}" data-sale-total="${selectedSale.total}" data-sale-subtotal="${saleSubtotal}" data-remaining-sale-total="${remainingSaleTotal}">
             <input type="hidden" name="sale_id" value="${selectedSale.id}">
 
             <div class="form-grid">
@@ -356,6 +408,7 @@ function renderSaleReturnPage(req, res, { saleId = null, form = {}, errors = [] 
             </div>
 
             <div class="invoice-totals">
+              ${selectedSale.discount > 0 ? '<div>إجمالي الأصناف قبل الخصم: <strong id="return-gross">0.00 ج.م</strong></div>' : ''}
               <div>إجمالي المرتجع: <strong id="return-total">0.00 ج.م</strong></div>
               <div>هيتخصم من المتبقي: <strong id="return-credit">0.00 ج.م</strong></div>
               <div>هيرجع كاش: <strong id="return-refund">0.00 ج.م</strong></div>
@@ -462,10 +515,11 @@ function renderPurchaseReturnPage(req, res, { purchaseId = null, form = {}, erro
     } else {
       const rows = items.map((item) => {
         const remaining = item.qty - item.returned_qty;
+        const remainingTotal = Math.max(0, item.line_total - item.returned_line_total);
         const maxQty = Math.min(remaining, item.stock_qty);
         const max = item.unit === 'meter' ? maxQty / 100 : maxQty;
         const input = maxQty > 0
-          ? `<input type="number" name="qty_${item.id}" class="return-qty" min="0" step="${unitStep(item.unit)}" max="${max}" data-unit="${item.unit}" data-price="${item.unit_price}" value="${escapeHtml(form.qty[item.id] ?? '')}">`
+          ? `<input type="number" name="qty_${item.id}" class="return-qty" min="0" step="${unitStep(item.unit)}" max="${max}" data-unit="${item.unit}" data-price="${item.unit_price}" data-remaining-qty="${remaining}" data-remaining-total="${remainingTotal}" value="${escapeHtml(form.qty[item.id] ?? '')}">`
           : '<span class="muted-small">المخزون صفر</span>';
 
         return `<tr>
@@ -625,7 +679,7 @@ router.post('/sales', (req, res) => {
       continue;
     }
 
-    const lineTotal = lineTotalFor(item.unit, quantity, item.unit_price);
+    const lineTotal = returnLineTotalFor(item, quantity);
     if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
       errors.push(`إجمالي السطر للمنتج "${item.name}" غير صحيح.`);
       continue;
@@ -636,14 +690,33 @@ router.post('/sales', (req, res) => {
 
   if (!lines.length) errors.push('اختار كمية مرتجعة لمنتج واحد على الأقل.');
 
-  const total = lines.reduce((sum, line) => sum + line.lineTotal, 0);
+  const grossTotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
+  const returnedSaleTotal = getReturnedSaleTotal(sale.id);
+  const total = saleReturnTotalFor(sale, grossTotal, returnedSaleTotal);
+
+  if (lines.length && !errors.length && total <= 0) {
+    errors.push('مبلغ المرتجع الصافي صفر بعد الخصم.');
+  }
+
+  if (!errors.length && total > 0) {
+    const balance = sale.customer_id ? getCustomerBalance(sale.customer_id) : 0;
+    const credit = Math.min(total, Math.max(balance, 0));
+    const refund = total - credit;
+
+    if (refund > 0) {
+      const cashBalance = getCashBalance();
+      if (refund > cashBalance) errors.push(insufficientCashMessage(cashBalance));
+    }
+  }
 
   if (errors.length) {
     return renderSaleReturnPage(req, res, { saleId: sale.id, form, errors });
   }
 
   const createReturn = db.transaction(() => {
+    const currentSale = getSale(sale.id);
     const currentItems = getSaleItems(sale.id);
+    const computedLines = [];
 
     for (const line of lines) {
       const current = currentItems.find((item) => item.id === line.item.id);
@@ -654,16 +727,44 @@ router.post('/sales', (req, res) => {
         error.userMessage = `الكمية المرتجعة من "${line.item.name}" أكبر من المتبقي.`;
         throw error;
       }
+
+      const lineTotal = returnLineTotalFor(current, line.quantity);
+      if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
+        const error = new Error('invalid_line_total');
+        error.userMessage = `إجمالي السطر للمنتج "${line.item.name}" غير صحيح.`;
+        throw error;
+      }
+
+      computedLines.push({ item: line.item, quantity: line.quantity, lineTotal });
     }
 
-    const balance = sale.customer_id ? getCustomerBalance(sale.customer_id) : 0;
-    const credit = Math.min(total, Math.max(balance, 0));
-    const refund = total - credit;
+    const txGrossTotal = computedLines.reduce((sum, line) => sum + line.lineTotal, 0);
+    const txReturnedSaleTotal = getReturnedSaleTotal(currentSale.id);
+    const txTotal = saleReturnTotalFor(currentSale, txGrossTotal, txReturnedSaleTotal);
+
+    if (txTotal <= 0) {
+      const error = new Error('zero_return_total');
+      error.userMessage = 'مبلغ المرتجع الصافي صفر بعد الخصم.';
+      throw error;
+    }
+
+    const balance = currentSale.customer_id ? getCustomerBalance(currentSale.customer_id) : 0;
+    const credit = Math.min(txTotal, Math.max(balance, 0));
+    const refund = txTotal - credit;
+
+    if (refund > 0) {
+      const currentCash = getCashBalance();
+      if (refund > currentCash) {
+        const error = new Error('insufficient_cash');
+        error.userMessage = insufficientCashMessage(currentCash);
+        throw error;
+      }
+    }
 
     const result = db.prepare(`
       INSERT INTO sale_returns (sale_id, return_date, total, credit, refund, note)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(sale.id, form.return_date, total, credit, refund, form.note);
+    `).run(currentSale.id, form.return_date, txTotal, credit, refund, form.note);
 
     const returnId = Number(result.lastInsertRowid);
     const insertItem = db.prepare(`
@@ -672,7 +773,7 @@ router.post('/sales', (req, res) => {
     `);
     const updateStock = db.prepare('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?');
 
-    for (const line of lines) {
+    for (const line of computedLines) {
       insertItem.run(
         returnId,
         line.item.id,
@@ -745,7 +846,7 @@ router.post('/purchases', (req, res) => {
       continue;
     }
 
-    const lineTotal = lineTotalFor(item.unit, quantity, item.unit_price);
+    const lineTotal = returnLineTotalFor(item, quantity);
     if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
       errors.push(`إجمالي السطر للمنتج "${item.name}" غير صحيح.`);
       continue;
@@ -756,14 +857,13 @@ router.post('/purchases', (req, res) => {
 
   if (!lines.length) errors.push('اختار كمية مرتجعة لمنتج واحد على الأقل.');
 
-  const total = lines.reduce((sum, line) => sum + line.lineTotal, 0);
-
   if (errors.length) {
     return renderPurchaseReturnPage(req, res, { purchaseId: purchase.id, form, errors });
   }
 
   const createReturn = db.transaction(() => {
     const currentItems = getPurchaseItems(purchase.id);
+    const computedLines = [];
 
     for (const line of lines) {
       const current = currentItems.find((item) => item.id === line.item.id);
@@ -774,16 +874,26 @@ router.post('/purchases', (req, res) => {
         error.userMessage = `الكمية المرتجعة من "${line.item.name}" أكبر من المتبقي.`;
         throw error;
       }
+
+      const lineTotal = returnLineTotalFor(current, line.quantity);
+      if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
+        const error = new Error('invalid_line_total');
+        error.userMessage = `إجمالي السطر للمنتج "${line.item.name}" غير صحيح.`;
+        throw error;
+      }
+
+      computedLines.push({ item: line.item, quantity: line.quantity, lineTotal });
     }
 
+    const txTotal = computedLines.reduce((sum, line) => sum + line.lineTotal, 0);
     const balance = getSupplierBalance(purchase.supplier_id);
-    const credit = Math.min(total, Math.max(balance, 0));
-    const refund = total - credit;
+    const credit = Math.min(txTotal, Math.max(balance, 0));
+    const refund = txTotal - credit;
 
     const result = db.prepare(`
       INSERT INTO purchase_returns (purchase_id, return_date, total, credit, refund, note)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(purchase.id, form.return_date, total, credit, refund, form.note);
+    `).run(purchase.id, form.return_date, txTotal, credit, refund, form.note);
 
     const returnId = Number(result.lastInsertRowid);
     const insertItem = db.prepare(`
@@ -796,7 +906,7 @@ router.post('/purchases', (req, res) => {
       WHERE id = ? AND stock_qty >= ?
     `);
 
-    for (const line of lines) {
+    for (const line of computedLines) {
       const stockResult = updateStock.run(line.quantity, line.item.product_id, line.quantity);
       if (stockResult.changes !== 1) {
         const error = new Error('insufficient_stock');

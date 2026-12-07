@@ -5,7 +5,10 @@
   const linesBody = document.getElementById('lines-body');
   const template = document.getElementById('line-template');
   const addButton = document.getElementById('add-line');
+  const discountInput = form.querySelector('input[name="discount"]');
   const paidInput = form.querySelector('input[name="paid"]');
+  const subtotalCell = document.getElementById('invoice-subtotal');
+  const discountCell = document.getElementById('invoice-discount');
   const totalCell = document.getElementById('invoice-total');
   const remainingCell = document.getElementById('invoice-remaining');
   let paidTouched = paidInput.value.trim() !== '';
@@ -72,20 +75,26 @@
   }
 
   function updateTotals() {
-    let total = 0;
+    let subtotal = 0;
 
     linesBody.querySelectorAll('.line-row').forEach((row) => {
-      total += Number(row.querySelector('.line-total').dataset.total || 0);
+      subtotal += Number(row.querySelector('.line-total').dataset.total || 0);
     });
 
-    if (!paidTouched && total > 0 && paidInput.value.trim() === '') {
-      paidInput.value = (total / 100).toFixed(2);
+    const parsedDiscount = discountInput ? parsePiastres(discountInput.value) : 0;
+    const discount = parsedDiscount === null ? 0 : parsedDiscount;
+    const net = Math.max(0, subtotal - discount);
+
+    if (!paidTouched) {
+      paidInput.value = net > 0 ? (net / 100).toFixed(2) : '';
     }
 
     const paid = parsePiastres(paidInput.value);
-    const remaining = total - (paid === null ? 0 : paid);
+    const remaining = net - (paid === null ? 0 : paid);
 
-    totalCell.textContent = formatMoney(total);
+    if (subtotalCell) subtotalCell.textContent = formatMoney(subtotal);
+    if (discountCell) discountCell.textContent = formatMoney(discount);
+    totalCell.textContent = formatMoney(net);
     remainingCell.textContent = formatMoney(remaining);
   }
 
@@ -97,6 +106,8 @@
   form.addEventListener('input', (event) => {
     if (event.target.matches('.line-qty')) {
       updateRow(event.target.closest('tr'));
+      updateTotals();
+    } else if (event.target === discountInput) {
       updateTotals();
     } else if (event.target === paidInput) {
       paidTouched = true;
