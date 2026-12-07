@@ -1,0 +1,17 @@
+{
+  "name": "eq-inv-project",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline Arabic shop app for an electrical supplies store",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0"
+  }
+}

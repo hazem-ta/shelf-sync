@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Generic coding-behavior rules, loaded alongside AGENTS.md.
+  "instructions": ["CLAUDE.md"],
+
+  // Auto-format files edited by OpenCode using built-in formatters.
+  "formatter": true,
+
+  // Avoid filesystem events from generated/dependency folders.
+  "watcher": {
+    "ignore": [
+      "node_modules/**",
+      "dist/**",
+      "build/**",
+      "out/**",
+      "coverage/**",
+      ".git/**",
+    ],
+  },
+}

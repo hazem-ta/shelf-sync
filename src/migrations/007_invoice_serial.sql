@@ -1,0 +1,1 @@
+ALTER TABLE settings ADD COLUMN next_invoice_serial INTEGER NOT NULL DEFAULT 1;
