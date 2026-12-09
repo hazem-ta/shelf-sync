@@ -27,7 +27,10 @@ function listSales({ search = '', status = 'all' } = {}) {
       c.name AS customer_name,
       c.phone AS customer_phone,
       (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) AS items_count,
-      (SELECT COALESCE(SUM(sr.total), 0) FROM sale_returns sr WHERE sr.sale_id = s.id) AS returned_total
+      (SELECT COALESCE(SUM(sr.credit), 0) FROM sale_returns sr WHERE sr.sale_id = s.id) AS returned_credit,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.cancelled_at IS NULL) AS later_paid,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.safe = 'cash' AND cp.cancelled_at IS NULL) AS later_paid_cash,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.safe = 'wallet' AND cp.cancelled_at IS NULL) AS later_paid_wallet
     FROM sales s
     LEFT JOIN customers c ON c.id = s.customer_id
     ORDER BY s.id DESC
@@ -37,8 +40,9 @@ function listSales({ search = '', status = 'all' } = {}) {
   const phoneQuery = normalizePhone(search);
 
   return rows.filter((row) => {
-    const paid = row.paid_cash + row.paid_wallet;
-    const remaining = row.total - paid;
+    const paid = row.paid_cash + row.paid_wallet + row.later_paid;
+    // Note: with settlementMode='account', credit can exceed this invoice's remaining; > 0 matches return-form open debt.
+    const remaining = row.total - paid - row.returned_credit;
     if (status === 'open' && remaining <= 0) return false;
     if (!query && !phoneQuery) return true;
 
@@ -56,7 +60,11 @@ function getSale(id) {
     SELECT s.*,
       c.name AS customer_name,
       c.phone AS customer_phone,
-      c.address AS customer_address
+      c.address AS customer_address,
+      (SELECT COALESCE(SUM(sr.credit), 0) FROM sale_returns sr WHERE sr.sale_id = s.id) AS returned_credit,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.cancelled_at IS NULL) AS later_paid,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.safe = 'cash' AND cp.cancelled_at IS NULL) AS later_paid_cash,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.safe = 'wallet' AND cp.cancelled_at IS NULL) AS later_paid_wallet
     FROM sales s
     LEFT JOIN customers c ON c.id = s.customer_id
     WHERE s.id = ?
@@ -267,7 +275,9 @@ function listRecentSales(limit = 6) {
   const safeLimit = Math.max(1, Math.min(20, Number(limit) || 6));
   return db.prepare(`
     SELECT s.id, s.invoice_no, s.sale_date, s.customer_id, s.total, s.paid_cash, s.paid_wallet,
-      c.name AS customer_name
+      c.name AS customer_name,
+      (SELECT COALESCE(SUM(sr.credit), 0) FROM sale_returns sr WHERE sr.sale_id = s.id) AS returned_credit,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.cancelled_at IS NULL) AS later_paid
     FROM sales s
     LEFT JOIN customers c ON c.id = s.customer_id
     ORDER BY s.id DESC
@@ -275,10 +285,22 @@ function listRecentSales(limit = 6) {
   `).all(safeLimit);
 }
 
+function listSalePayments(saleId) {
+  const id = Number(saleId);
+  if (!Number.isInteger(id)) return [];
+  return db.prepare(`
+    SELECT *
+    FROM customer_payments
+    WHERE sale_id = ?
+    ORDER BY paid_at DESC, id DESC
+  `).all(id);
+}
+
 module.exports = {
   listSales,
   listRecentSales,
   getSale,
   getSaleItems,
+  listSalePayments,
   createSale
 };

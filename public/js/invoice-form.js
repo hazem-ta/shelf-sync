@@ -16,6 +16,8 @@
   const discountEl = document.getElementById('invoice-discount');
   const totalEl = document.getElementById('invoice-total');
   const remainingEl = document.getElementById('invoice-remaining');
+  const stickyTotalEl = document.getElementById('sticky-total');
+  const stickyRemainingEl = document.getElementById('sticky-remaining');
 
   const singlePayBox = document.getElementById('single-pay-box');
   const splitPayBox = document.getElementById('split-pay-box');
@@ -30,6 +32,12 @@
 
   let isSplitMode = form.dataset.splitInit === '1';
   let paidTouched = form.dataset.paidTouched === '1';
+  let dirty = Boolean(document.getElementById('form-errors'));
+  let submitting = false;
+
+  function markDirty() {
+    dirty = true;
+  }
 
   function normalizeDigits(value) {
     return String(value ?? '')
@@ -203,6 +211,8 @@
     if (discountEl) discountEl.textContent = formatMoney(discount);
     if (totalEl) totalEl.textContent = formatMoney(net);
     if (remainingEl) remainingEl.textContent = formatMoney(remaining);
+    if (stickyTotalEl) stickyTotalEl.textContent = formatMoney(net);
+    if (stickyRemainingEl) stickyRemainingEl.textContent = formatMoney(remaining);
   }
 
   function renderPayMode() {
@@ -294,7 +304,9 @@
         }
       });
       updateTotals();
+      markDirty();
       majorModal.close();
+      if (window.ShopToast) window.ShopToast.show('تم تعريف الوحدة الكبرى');
     });
   }
 
@@ -302,12 +314,19 @@
   linesBody.addEventListener('change', (event) => {
     const row = event.target.closest('.line-row');
     if (!row) return;
+    markDirty();
 
     if (event.target.matches('.line-product')) {
       const product = productMap.get(String(event.target.value));
       populateUnitSelect(row, product, 'minor');
       updateRow(row, { resetPrice: true });
       updateTotals();
+      if (event.target.value) {
+        const rows = Array.from(linesBody.querySelectorAll('.line-row'));
+        if (rows[rows.length - 1] === row) {
+          addLine({ focus: false });
+        }
+      }
       const qtyInput = row.querySelector('.line-qty');
       if (event.target.value && !qtyInput.value) qtyInput.focus();
       return;
@@ -326,6 +345,9 @@
   });
 
   form.addEventListener('input', (event) => {
+    if (!event.target.matches('.combo-input')) {
+      markDirty();
+    }
     if (event.target.matches('.line-qty, .line-price')) {
       updateRow(event.target.closest('.line-row'), { resetPrice: false });
       updateTotals();
@@ -340,13 +362,28 @@
   });
 
   form.addEventListener('change', (event) => {
+    markDirty();
     if (event.target.matches('input[name="pay_safe"]')) {
       updateTotals();
     }
   });
 
+  form.addEventListener('focusin', (event) => {
+    if (event.target.matches('.line-qty, .line-price, input[name="discount"], #paid-single-input, #paid-cash-split, #paid-wallet-split')) {
+      const target = event.target;
+      setTimeout(() => {
+        if (document.activeElement === target) {
+          try {
+            target.select();
+          } catch (e) {}
+        }
+      }, 0);
+    }
+  });
+
   linesBody.addEventListener('click', (event) => {
     if (!event.target.matches('.remove-line')) return;
+    markDirty();
     const row = event.target.closest('.line-row');
     const rows = linesBody.querySelectorAll('.line-row');
     if (rows.length > 1) {
@@ -363,17 +400,22 @@
     updateTotals();
   });
 
-  function addLine() {
+  function addLine({ focus = true } = {}) {
     const row = template.content.firstElementChild.cloneNode(true);
     linesBody.appendChild(row);
     if (window.ShopSearchable) window.ShopSearchable.initAll(row);
     updateRow(row, { resetPrice: false });
     updateTotals();
-    row.querySelector('.line-product').dispatchEvent(new CustomEvent('searchable:focus'));
+    if (focus) {
+      row.querySelector('.line-product').dispatchEvent(new CustomEvent('searchable:focus'));
+    }
     return row;
   }
 
-  addLineBtn.addEventListener('click', addLine);
+  addLineBtn.addEventListener('click', () => {
+    markDirty();
+    addLine();
+  });
 
   linesBody.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
@@ -396,6 +438,7 @@
 
   if (toggleSplitBtn) {
     toggleSplitBtn.addEventListener('click', () => {
+      markDirty();
       if (!isSplitMode) {
         const current = parsePiastres(paidSingleInput.value) || 0;
         const safe = selectedSingleSafe();
@@ -414,6 +457,7 @@
 
   if (payFullBtn) {
     payFullBtn.addEventListener('click', () => {
+      markDirty();
       paidTouched = false;
       isSplitMode = false;
       renderPayMode();
@@ -422,6 +466,7 @@
 
   if (payCreditBtn) {
     payCreditBtn.addEventListener('click', () => {
+      markDirty();
       paidTouched = true;
       if (isSplitMode) {
         paidCashSplit.value = '0';
@@ -478,7 +523,9 @@
       sel.value = String(data.id);
       sel.dispatchEvent(new CustomEvent('searchable:sync'));
       quickPartyModal.querySelectorAll('[data-field]').forEach((i) => { i.value = ''; });
+      markDirty();
       quickPartyModal.close();
+      if (window.ShopToast) window.ShopToast.show(mode === 'sale' ? 'تمت إضافة العميل' : 'تمت إضافة المورد');
     });
   }
 
@@ -525,10 +572,45 @@
       quickProdModal.querySelectorAll('input').forEach((i) => {
         if (i.id !== 'qprod-threshold') i.value = '';
       });
+      markDirty();
       quickProdModal.close();
+      if (window.ShopToast) window.ShopToast.show('تمت إضافة الصنف الجديد');
       target.querySelector('.line-qty').focus();
     });
   }
+
+  form.addEventListener('submit', (event) => {
+    if (!event.defaultPrevented) {
+      submitting = true;
+      dirty = false;
+    }
+  });
+
+  window.addEventListener('beforeunload', (event) => {
+    if (dirty && !submitting) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+
+  document.addEventListener('click', (event) => {
+    const link = event.target.closest('a[href]');
+    if (!link || !dirty || submitting) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (link.target === '_blank' || link.hasAttribute('download')) return;
+
+    const href = link.getAttribute('href') || '';
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+
+    const url = new URL(link.href, window.location.href);
+    if (url.origin !== window.location.origin) return;
+
+    if (!window.confirm('فيه بيانات في الفاتورة لم تُحفظ. تحب تسيب الصفحة؟')) {
+      event.preventDefault();
+      return;
+    }
+    dirty = false;
+  });
 
   // Initialize existing rows on load
   linesBody.querySelectorAll('.line-row').forEach((row) => {

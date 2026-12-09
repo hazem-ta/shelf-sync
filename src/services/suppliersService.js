@@ -148,7 +148,40 @@ function updateSupplier(id, { name, phone, company, openingBalance = 0, note = '
   })();
 }
 
-function recordSupplierPayment({ supplierId, amount, safe, paidAt, note = '' }) {
+function getSupplierPaymentTargets(supplierId) {
+  const supplier = getSupplier(supplierId);
+  if (!supplier) return { openingRemaining: 0, openPurchases: [] };
+
+  const balance = Math.max(0, getSupplierBalance(supplier.id));
+  const openingPaidRow = db.prepare(`
+    SELECT COALESCE(SUM(amount), 0) AS total
+    FROM supplier_payments
+    WHERE supplier_id = ? AND purchase_id IS NULL AND cancelled_at IS NULL
+  `).get(supplier.id);
+  const openingPaid = openingPaidRow ? openingPaidRow.total : 0;
+  const openingRemaining = Math.min(Math.max(0, supplier.opening_balance - openingPaid), balance);
+
+  const purchases = db.prepare(`
+    SELECT p.*,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.cancelled_at IS NULL) AS later_paid,
+      (SELECT COALESCE(SUM(pr.credit), 0) FROM purchase_returns pr WHERE pr.purchase_id = p.id) AS returned_credit
+    FROM purchases p
+    WHERE p.supplier_id = ?
+    ORDER BY p.purchase_date ASC, p.id ASC
+  `).all(supplier.id);
+
+  const openPurchases = purchases
+    .map((p) => {
+      const rawRemaining = Math.max(0, p.total - p.paid_cash - p.paid_wallet - p.later_paid - p.returned_credit);
+      const remaining = Math.min(rawRemaining, balance);
+      return { ...p, remaining };
+    })
+    .filter((p) => p.remaining > 0);
+
+  return { openingRemaining, openPurchases };
+}
+
+function recordSupplierPayment({ supplierId, purchaseId = null, forOpeningBalance = false, amount, safe, paidAt, note = '' }) {
   const id = Number(supplierId);
   const cleanNote = String(note || '').trim();
   if (!Number.isSafeInteger(amount) || amount <= 0) throw domainError('اكتب مبلغ صحيح أكبر من صفر.');
@@ -156,6 +189,20 @@ function recordSupplierPayment({ supplierId, amount, safe, paidAt, note = '' }) 
   if (!isValidDateInput(paidAt)) throw domainError('اختار تاريخ صحيح.');
   if (isFutureDate(paidAt)) throw domainError('تاريخ الدفعة مش ممكن يكون في المستقبل.');
   if (cleanNote.length > 300) throw domainError('الملاحظة طويلة جدًا.');
+
+  const hasPurchaseId = purchaseId !== null && purchaseId !== undefined && String(purchaseId).trim() !== '';
+  const isOpening = Boolean(forOpeningBalance);
+  if ((hasPurchaseId && isOpening) || (!hasPurchaseId && !isOpening)) {
+    throw domainError('اختار الفاتورة أو الرصيد السابق اللي بتسدد عليه.');
+  }
+
+  let targetPurchaseId = null;
+  if (hasPurchaseId) {
+    targetPurchaseId = Number(purchaseId);
+    if (!Number.isInteger(targetPurchaseId) || targetPurchaseId <= 0) {
+      throw domainError('اختار الفاتورة أو الرصيد السابق اللي بتسدد عليه.');
+    }
+  }
 
   return db.transaction(() => {
     const supplier = getSupplier(id);
@@ -165,12 +212,48 @@ function recordSupplierPayment({ supplierId, amount, safe, paidAt, note = '' }) 
     if (balance <= 0) throw domainError('مفيش متبقي للمورد ده.');
     if (amount > balance) throw domainError('المبلغ أكبر من المتبقي للمورد.');
 
+    let resolvedPurchaseId = null;
+    if (isOpening) {
+      const openingPaidRow = db.prepare(`
+        SELECT COALESCE(SUM(amount), 0) AS total
+        FROM supplier_payments
+        WHERE supplier_id = ? AND purchase_id IS NULL AND cancelled_at IS NULL
+      `).get(supplier.id);
+      const openingPaid = openingPaidRow ? openingPaidRow.total : 0;
+      const openingRemaining = Math.max(0, supplier.opening_balance - openingPaid);
+      if (openingRemaining <= 0) {
+        throw domainError('الرصيد السابق للمورد ده مسدد بالكامل بالفعل.');
+      }
+      if (amount > openingRemaining) {
+        throw domainError('المبلغ أكبر من المتبقي على الرصيد السابق.');
+      }
+    } else {
+      const purchase = db.prepare(`
+        SELECT p.*,
+          (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.cancelled_at IS NULL) AS later_paid,
+          (SELECT COALESCE(SUM(pr.credit), 0) FROM purchase_returns pr WHERE pr.purchase_id = p.id) AS returned_credit
+        FROM purchases p
+        WHERE p.id = ? AND p.supplier_id = ?
+      `).get(targetPurchaseId, supplier.id);
+      if (!purchase) {
+        throw domainError('الفاتورة المختارة مش موجودة أو مش تابعة للمورد ده.');
+      }
+      const purchaseRemaining = Math.max(0, purchase.total - purchase.paid_cash - purchase.paid_wallet - purchase.later_paid - purchase.returned_credit);
+      if (purchaseRemaining <= 0) {
+        throw domainError('الفاتورة دي مسددة بالكامل بالفعل.');
+      }
+      if (amount > purchaseRemaining) {
+        throw domainError('المبلغ أكبر من المتبقي على الفاتورة المختارة.');
+      }
+      resolvedPurchaseId = purchase.id;
+    }
+
     assertSafeHasFunds(safe, amount);
 
     const result = db.prepare(`
-      INSERT INTO supplier_payments (supplier_id, amount, safe, paid_at, note)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(supplier.id, amount, safe, paidAt, cleanNote);
+      INSERT INTO supplier_payments (supplier_id, purchase_id, amount, safe, paid_at, note)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(supplier.id, resolvedPurchaseId, amount, safe, paidAt, cleanNote);
 
     return Number(result.lastInsertRowid);
   })();
@@ -202,7 +285,13 @@ function getSupplierStatement(supplierId) {
     WHERE p.supplier_id = ?
     ORDER BY pr.return_date ASC, pr.id ASC
   `).all(supplier.id);
-  const payments = db.prepare('SELECT * FROM supplier_payments WHERE supplier_id = ? ORDER BY paid_at ASC, id ASC').all(supplier.id);
+  const payments = db.prepare(`
+    SELECT sp.*, pr.invoice_no AS purchase_invoice_no
+    FROM supplier_payments sp
+    LEFT JOIN purchases pr ON pr.id = sp.purchase_id
+    WHERE sp.supplier_id = ?
+    ORDER BY sp.paid_at ASC, sp.id ASC
+  `).all(supplier.id);
 
   const entries = [];
 
@@ -242,10 +331,12 @@ function getSupplierStatement(supplierId) {
       createdAt: pay.created_at,
       sortOrder: 30,
       type: 'دفعة سداد',
-      description: `سداد (${safeLabel(pay.safe)})${pay.note ? ` — ${pay.note}` : ''}`,
+      description: pay.purchase_id
+        ? `سداد فاتورة #${pay.purchase_id}${pay.purchase_invoice_no ? ` (${pay.purchase_invoice_no})` : ''} (${safeLabel(pay.safe)})${pay.note ? ` — ${pay.note}` : ''}`
+        : `${supplier.opening_balance > 0 ? 'سداد على الرصيد السابق' : 'دفعة سداد'} (${safeLabel(pay.safe)})${pay.note ? ` — ${pay.note}` : ''}`,
       debit: 0,
       credit: pay.amount,
-      href: null
+      href: pay.purchase_id ? `/purchases/${pay.purchase_id}` : null
     });
   }
 
@@ -284,7 +375,8 @@ function getSupplierStatement(supplierId) {
     rows,
     purchases,
     returns,
-    payments
+    payments,
+    paymentTargets: getSupplierPaymentTargets(supplier.id)
   };
 }
 
@@ -293,6 +385,7 @@ module.exports = {
   getSupplierDebtTotal,
   listSuppliers,
   getSupplier,
+  getSupplierPaymentTargets,
   createSupplier,
   updateSupplier,
   recordSupplierPayment,

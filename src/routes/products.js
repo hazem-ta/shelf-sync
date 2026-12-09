@@ -53,18 +53,21 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
           ${p.company ? `<div class="muted-small">${escapeHtml(p.company)}</div>` : ''}
         </td>
         <td>${unitText}</td>
-        <td class="money">${costText}</td>
-        <td class="money">${priceText}</td>
-        <td>
+        <td class="money" data-sort-value="${p.minor_purchase_price}">${costText}</td>
+        <td class="money" data-sort-value="${p.minor_sale_price}">${priceText}</td>
+        <td data-sort-value="${p.stock_qty}">
           <div><strong>${escapeHtml(p.stock_display)}</strong></div>
           ${stockBadge}
         </td>
         <td>${p.main_supplier_name ? `${escapeHtml(p.main_supplier_name)}<div class="muted-small">${escapeHtml(p.main_supplier_phone)}</div>` : '—'}</td>
-        <td><a class="link" href="/products/${p.id}/edit">تعديل</a></td>
+        <td class="row-actions"><a class="link" href="/products/${p.id}/edit">تعديل</a></td>
       </tr>`;
   }).join('');
 
   const hasMajorDraft = Boolean(form.major_unit_id || form.major_factor || form.major_purchase_price || form.major_sale_price);
+  const isUnfilteredEmpty = !search && filter !== 'low' && products.length === 0;
+  const hasFormInput = Boolean(form.name || form.company || form.main_supplier_id || form.minor_unit_id || form.minor_purchase_price || form.minor_sale_price || form.major_unit_id || form.major_factor || form.major_purchase_price || form.major_sale_price || (form.low_stock_threshold !== undefined && form.low_stock_threshold !== '' && String(form.low_stock_threshold) !== '5'));
+  const openAddPanel = isUnfilteredEmpty || errors.length > 0 || hasFormInput;
 
   res.send(renderPage({
     title: 'المنتجات',
@@ -86,12 +89,14 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
       ${notice ? `<div class="notice" role="status">${escapeHtml(notice)}</div>` : ''}
       ${renderErrors(errors)}
 
-      <section class="card">
-        <div class="card-head">
-          <h2>إضافة منتج جديد</h2>
-          <span class="muted-small">الكمية المبدئية: 0 تلقائيًا</span>
-        </div>
-        <form method="post" action="/products" id="product-create-form" class="form">
+      <section class="card add-panel-card">
+        <details class="add-panel"${openAddPanel ? ' open' : ''}>
+          <summary class="add-panel-summary">
+            <span>+ إضافة منتج جديد</span>
+            <span class="add-panel-hint">الكمية المبدئية: 0 تلقائيًا</span>
+          </summary>
+          <div class="add-panel-body">
+            <form method="post" action="/products" id="product-create-form" class="form">
           <div class="form-row-3">
             <label>
               اسم المنتج *
@@ -163,16 +168,18 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
             </div>
           </details>
 
-          <div class="form-actions">
-            <button type="submit" class="btn">حفظ المنتج الجديد</button>
+              <div class="form-actions">
+                <button type="submit" class="btn">حفظ المنتج الجديد</button>
+              </div>
+            </form>
           </div>
-        </form>
+        </details>
       </section>
 
       <section class="card table-card">
         <div class="card-head">
           <div class="filter-pills">
-            <h2>كل المنتجات</h2>
+            <h2>كل المنتجات (${products.length})</h2>
             <a class="btn btn-small ${filter !== 'low' ? '' : 'btn-secondary'}" href="/products${search ? `?q=${encodeURIComponent(search)}` : ''}">الكل</a>
             <a class="btn btn-small ${filter === 'low' ? '' : 'btn-secondary'}" href="/products?filter=low${search ? `&q=${encodeURIComponent(search)}` : ''}">نواقص المخزون (${lowCount})</a>
           </div>
@@ -180,30 +187,33 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
             ${filter === 'low' ? '<input type="hidden" name="filter" value="low">' : ''}
             <input type="search" name="q" value="${escapeHtml(search)}" placeholder="ابحث باسم الصنف أو الشركة أو المورد...">
             <button type="submit" class="btn btn-small btn-secondary">بحث</button>
+            ${search ? `<a class="btn btn-small btn-secondary" href="/products${filter === 'low' ? '?filter=low' : ''}">الكل</a>` : ''}
           </form>
         </div>
         ${products.length ? `
           <div class="table-wrap">
-            <table>
+            <table data-sortable>
               <thead>
                 <tr>
-                  <th>المنتج والشركة</th>
+                  <th data-sort="text">المنتج والشركة</th>
                   <th>الوحدات</th>
-                  <th>سعر الشراء</th>
-                  <th>سعر البيع</th>
-                  <th>المخزون الحالي</th>
-                  <th>المورد الرئيسي</th>
+                  <th data-sort="number">سعر الشراء</th>
+                  <th data-sort="number">سعر البيع</th>
+                  <th data-sort="number">المخزون الحالي</th>
+                  <th data-sort="text">المورد الرئيسي</th>
                   <th></th>
                 </tr>
               </thead>
               <tbody>${rows}</tbody>
             </table>
-          </div>` : '<div class="empty-state"><p>مفيش منتجات مطابقة للبحث حاليًا.</p></div>'}
+          </div>` : (search
+            ? '<div class="empty-state"><p>مفيش منتجات مطابقة للبحث حاليًا.</p><a class="btn btn-secondary" href="/products">امسح البحث</a></div>'
+            : '<div class="empty-state"><p>مفيش منتجات مطابقة للبحث حاليًا.</p></div>')}
       </section>
 
-      <dialog id="quick-unit-modal" class="shop-modal">
+      <dialog id="quick-unit-modal" class="shop-modal" aria-labelledby="quick-unit-title">
         <div class="modal-head">
-          <h3>إضافة وحدة قياس جديدة</h3>
+          <h3 id="quick-unit-title">إضافة وحدة قياس جديدة</h3>
           <button type="button" class="btn btn-small btn-secondary" data-close-modal>إغلاق</button>
         </div>
         <div class="form">
@@ -218,9 +228,9 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
         </div>
       </dialog>
 
-      <dialog id="quick-supplier-modal" class="shop-modal">
+      <dialog id="quick-supplier-modal" class="shop-modal" aria-labelledby="qs-title">
         <div class="modal-head">
-          <h3>إضافة مورد سريع</h3>
+          <h3 id="qs-title">إضافة مورد سريع</h3>
           <button type="button" class="btn btn-small btn-secondary" data-close-modal>إغلاق</button>
         </div>
         <div class="form">
@@ -290,6 +300,7 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
           });
           minorSel.value = String(data.id);
           unitModal.close();
+          if (window.ShopToast) window.ShopToast.show('تمت إضافة الوحدة الجديدة');
         });
 
         const supModal = document.getElementById('quick-supplier-modal');
@@ -322,6 +333,7 @@ function renderProductsPage(req, res, { form = {}, errors = [], notice = '', sea
           supSel.value = String(data.id);
           supSel.dispatchEvent(new CustomEvent('searchable:sync'));
           supModal.close();
+          if (window.ShopToast) window.ShopToast.show('تمت إضافة المورد');
         });
       })();
       </script>

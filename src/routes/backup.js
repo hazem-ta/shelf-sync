@@ -2,7 +2,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const express = require('express');
-const { execFile } = require('child_process');
 const Database = require('better-sqlite3');
 const db = require('../db');
 const { renderPage, renderErrors } = require('../lib/layout');
@@ -123,327 +122,71 @@ function validateBackup(filePath) {
   }
 }
 
-// The dialog is compiled once into a DLL (see ensurePickerDll) so every click
-// does not pay the C# compile cost again.
-const FOLDER_PICKER_SOURCE = String.raw`using System;
-using System.Text;
-using System.Runtime.InteropServices;
+function resolveBrowseDir(requested) {
+  let candidate = requested ? path.resolve(String(requested)) : path.resolve(getBackupDir());
 
-public static class ShopFolderPicker
-{
-    private const uint FOS_PICKFOLDERS = 0x00000020;
-    private const uint FOS_FORCEFILESYSTEM = 0x00000040;
-    private const uint FOS_PATHMUSTEXIST = 0x00000800;
-    private const int SIGDN_FILESYSPATH = unchecked((int)0x80058000);
-
-    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
-    private class FileOpenDialog { }
-
-    [ComImport, Guid("d57c7288-d4ad-4768-be02-9d969532d960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IFileOpenDialog
-    {
-        [PreserveSig] int Show(IntPtr parent);
-        void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
-        void SetFileTypeIndex(uint iFileType);
-        void GetFileTypeIndex(out uint piFileType);
-        void Advise(IntPtr pfde, out uint pdwCookie);
-        void Unadvise(uint dwCookie);
-        void SetOptions(uint fos);
-        void GetOptions(out uint fos);
-        void SetDefaultFolder(IShellItem psi);
-        void SetFolder(IShellItem psi);
-        void GetFolder(out IShellItem ppsi);
-        void GetCurrentSelection(out IShellItem ppsi);
-        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
-        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
-        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
-        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
-        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
-        void GetResult(out IShellItem ppsi);
-        void AddPlace(IShellItem psi, int fdap);
-        void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
-        void Close(int hr);
-        void SetClientGuid(ref Guid guid);
-        void ClearClientData();
-        void SetFilter(IntPtr pFilter);
-        void GetResults(out IntPtr ppenum);
-        void GetSelectedItems(out IntPtr ppsai);
+  while (candidate) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) return candidate;
+    } catch (error) {
+      // Walk up until an existing directory is found.
     }
 
-    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IShellItem
-    {
-        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
-        void GetParent(out IShellItem ppsi);
-        void GetDisplayName(int sigdnName, out IntPtr ppszName);
-        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
-        void Compare(IShellItem psi, uint hint, out int piOrder);
-    }
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
-
-    private delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern IntPtr SetActiveWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
-    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
-
-    // The dialog is created by a hidden background process, so Windows opens it
-    // behind the browser. Find it and force it to the front.
-    public static IntPtr FindDialog()
-    {
-        IntPtr found = IntPtr.Zero;
-        uint processId = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
-
-        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
-        {
-            uint owner;
-            GetWindowThreadProcessId(hWnd, out owner);
-
-            if (owner != processId || !IsWindowVisible(hWnd)) return true;
-
-            StringBuilder name = new StringBuilder(64);
-            GetClassName(hWnd, name, name.Capacity);
-
-            if (name.ToString() != "#32770") return true;
-
-            found = hWnd;
-            return false;
-        }, IntPtr.Zero);
-
-        return found;
-    }
-
-    public static void BringToFront(IntPtr hWnd)
-    {
-        IntPtr foreground = GetForegroundWindow();
-        uint foregroundThread = GetWindowThreadProcessId(foreground, IntPtr.Zero);
-        uint currentThread = GetCurrentThreadId();
-
-        // A background process may not steal the focus on its own, so briefly
-        // share the input state with the window that currently has it.
-        AttachThreadInput(currentThread, foregroundThread, true);
-        SetWindowPos(hWnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002);
-        BringWindowToTop(hWnd);
-        SetForegroundWindow(hWnd);
-        SetActiveWindow(hWnd);
-        AttachThreadInput(currentThread, foregroundThread, false);
-    }
-
-    public static string Pick(string title, string initialDir, IntPtr owner)
-    {
-        IFileOpenDialog dialog = (IFileOpenDialog)new FileOpenDialog();
-
-        uint options;
-        dialog.GetOptions(out options);
-        dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        dialog.SetTitle(title);
-        dialog.SetOkButtonLabel("اختار الفولدر ده");
-
-        if (!string.IsNullOrEmpty(initialDir))
-        {
-            try
-            {
-                Guid iid = typeof(IShellItem).GUID;
-                IShellItem folder;
-                if (SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref iid, out folder) == 0)
-                {
-                    dialog.SetFolder(folder);
-                    Marshal.ReleaseComObject(folder);
-                }
-            }
-            catch { }
-        }
-
-        int hr = dialog.Show(owner);
-        string result = null;
-
-        if (hr == 0)
-        {
-            IShellItem item;
-            dialog.GetResult(out item);
-            IntPtr name;
-            item.GetDisplayName(SIGDN_FILESYSPATH, out name);
-            result = Marshal.PtrToStringUni(name);
-            Marshal.FreeCoTaskMem(name);
-            Marshal.ReleaseComObject(item);
-        }
-
-        Marshal.ReleaseComObject(dialog);
-        return result;
-    }
-}
-`;
-
-// Runs as a .ps1 file so the Arabic strings keep their letters (a -Command
-// argument gets re-encoded as "?" on machines with a non-Arabic code page).
-// The dialog is shown by a topmost hidden owner, so it opens in front of the
-// browser instead of behind it.
-const FOLDER_PICKER_SCRIPT = String.raw`param(
-  [string]$OutFile,
-  [string]$InitialDir,
-  [string]$DllPath
-)
-
-$ErrorActionPreference = 'Stop'
-
-Add-Type -AssemblyName System.Windows.Forms | Out-Null
-Add-Type -AssemblyName System.Drawing | Out-Null
-Add-Type -Path $DllPath | Out-Null
-
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.ShowInTaskbar = $false
-$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-$owner.Size = New-Object System.Drawing.Size(1, 1)
-
-# The dialog opens behind the browser because this process runs in the
-# background, so push it to the front once it appears and keep it there.
-$script:pushes = 0
-$script:pullToFront = New-Object System.Windows.Forms.Timer
-$script:pullToFront.Interval = 250
-$script:pullToFront.Add_Tick({
-  $dialogHandle = [ShopFolderPicker]::FindDialog()
-  if ($dialogHandle -ne [IntPtr]::Zero) {
-    [ShopFolderPicker]::BringToFront($dialogHandle)
-    $script:pushes = $script:pushes + 1
-    if ($script:pushes -ge 8) {
-      $script:pullToFront.Stop()
-    }
+    const parent = path.dirname(candidate);
+    if (parent === candidate) break;
+    candidate = parent;
   }
-})
 
-try {
-  $owner.Show()
-  $script:pullToFront.Start()
-  $selected = [ShopFolderPicker]::Pick('اختار مكان النسخ الاحتياطي', $InitialDir, $owner.Handle)
-} finally {
-  $script:pullToFront.Stop()
-  $owner.Close()
-  $owner.Dispose()
+  const home = os.homedir();
+  try {
+    if (fs.statSync(home).isDirectory()) return home;
+  } catch (error) {
+    // Fallback to available drives below.
+  }
+
+  const drives = listDrives();
+  if (drives.length) return drives[0].root;
+
+  return path.resolve('.');
 }
 
-[System.IO.File]::WriteAllText($OutFile, [string]$selected, (New-Object System.Text.UTF8Encoding($false)))
-`;
+function buildBreadcrumbs(dirPath) {
+  const resolved = path.resolve(dirPath);
+  const parsed = path.parse(resolved);
+  const rootLabel = parsed.root.replace(/[\\/]+$/, '') || parsed.root;
+  const crumbs = [{ label: rootLabel, path: parsed.root }];
+  const rest = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
 
-// The dialog is compiled into a DLL the first time the program runs, so later
-// clicks skip the C# compile step and open the window straight away.
-const PICKER_DLL = path.join(os.tmpdir(), 'shop-folder-picker-v1.dll');
-let pickerDllPromise = null;
+  let current = parsed.root;
+  for (const segment of rest) {
+    current = path.join(current, segment);
+    crumbs.push({ label: segment, path: current });
+  }
 
-function ensurePickerDll() {
-  if (pickerDllPromise) return pickerDllPromise;
-
-  pickerDllPromise = new Promise((resolve) => {
-    if (fs.existsSync(PICKER_DLL)) {
-      resolve(PICKER_DLL);
-      return;
-    }
-
-    const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const scriptPath = path.join(os.tmpdir(), `shop-folder-picker-build-${stamp}.ps1`);
-    const buildPath = path.join(os.tmpdir(), `shop-folder-picker-build-${stamp}.dll`);
-
-    const script = [
-      "$ErrorActionPreference = 'Stop'",
-      "Add-Type -TypeDefinition @'\n" + FOLDER_PICKER_SOURCE + "\n'@ -OutputAssembly $args[0] -OutputType Library"
-    ].join('\n');
-
-    try {
-      fs.writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8');
-    } catch (error) {
-      console.error(error);
-      pickerDllPromise = null;
-      resolve(null);
-      return;
-    }
-
-    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, buildPath], { windowsHide: true }, (error) => {
-      try {
-        if (!error && fs.existsSync(buildPath)) {
-          fs.renameSync(buildPath, PICKER_DLL);
-          resolve(PICKER_DLL);
-          return;
-        }
-      } catch (renameError) {
-        console.error(renameError);
-      } finally {
-        for (const filePath of [scriptPath, buildPath]) {
-          try {
-            fs.rmSync(filePath, { force: true });
-          } catch (cleanupError) {
-            // Temporary files only.
-          }
-        }
-      }
-
-      pickerDllPromise = null;
-      resolve(null);
-    });
-  });
-
-  return pickerDllPromise;
+  return crumbs;
 }
 
-// Compile in the background at startup so the first click is fast too.
-setTimeout(() => {
-  ensurePickerDll();
-}, 1000).unref();
+function getQuickPlaces() {
+  const candidates = [
+    { label: 'المستندات', path: path.join(os.homedir(), 'Documents') },
+    { label: 'سطح المكتب', path: path.join(os.homedir(), 'Desktop') },
+    { label: 'التنزيلات', path: path.join(os.homedir(), 'Downloads') }
+  ];
 
-async function chooseFolder(initialDir) {
-  const dllPath = await ensurePickerDll();
-  if (!dllPath) return null;
-
-  return new Promise((resolve) => {
-    const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const scriptPath = path.join(os.tmpdir(), `shop-pick-folder-${stamp}.ps1`);
-    const outPath = path.join(os.tmpdir(), `shop-pick-folder-${stamp}.txt`);
-
-    const cleanup = () => {
-      for (const filePath of [scriptPath, outPath]) {
-        try {
-          fs.rmSync(filePath, { force: true });
-        } catch (error) {
-          // Temporary files only.
-        }
-      }
-    };
-
+  const places = candidates.filter((place) => {
     try {
-      fs.writeFileSync(scriptPath, `\uFEFF${FOLDER_PICKER_SCRIPT}`, 'utf8');
+      return fs.statSync(place.path).isDirectory();
     } catch (error) {
-      console.error(error);
-      cleanup();
-      resolve(null);
-      return;
+      return false;
     }
-
-    const args = ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, outPath, initialDir || '', dllPath];
-
-    execFile('powershell.exe', args, { windowsHide: true }, () => {
-      let selected = null;
-
-      try {
-        selected = fs.readFileSync(outPath, 'utf8').trim() || null;
-      } catch (error) {
-        selected = null;
-      }
-
-      cleanup();
-      resolve(selected);
-    });
   });
+
+  return places.concat(
+    listDrives().map((drive) => ({
+      label: `قرص ${drive.letter}:`,
+      path: drive.root
+    }))
+  );
 }
 
 function renderBackupPage(req, res, { errors = [], notice = '' } = {}) {
@@ -471,10 +214,16 @@ function renderBackupPage(req, res, { errors = [], notice = '' } = {}) {
 
   const restoreRows = restoreGroups.map((group) => group.files.map((file) => `
     <tr>
-      <td>${escapeHtml(group.dir)}</td>
+      <td dir="ltr">${escapeHtml(group.dir)}</td>
       <td>${escapeHtml(backupLabel(file.name))}</td>
-      <td>${formatSize(file.size)}</td>
-      <td><a class="link" href="/backup/restore?dir=${encodeURIComponent(group.dir)}&file=${encodeURIComponent(file.name)}">استعادة</a></td>
+      <td class="row-actions">
+        <a class="btn btn-small btn-secondary" href="/backup/restore?dir=${encodeURIComponent(group.dir)}&file=${encodeURIComponent(file.name)}">استعادة</a>
+        <form method="post" action="/backup/delete" class="inline-form" onsubmit="return confirm('متأكد إنك عايز تحذف النسخة الاحتياطية دي نهائيًا؟')">
+          <input type="hidden" name="dir" value="${escapeHtml(group.dir)}">
+          <input type="hidden" name="file" value="${escapeHtml(file.name)}">
+          <button type="submit" class="btn btn-small btn-danger-soft">حذف</button>
+        </form>
+      </td>
     </tr>`).join('')).join('');
 
   const lastBackup = info && info.at && info.path ? `
@@ -500,6 +249,9 @@ function renderBackupPage(req, res, { errors = [], notice = '' } = {}) {
       <header class="page-head">
         <div>
           <h1>الإعدادات</h1>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-secondary" data-open-shortcuts>اختصارات الكيبورد (?)</button>
         </div>
       </header>
 
@@ -536,23 +288,39 @@ function renderBackupPage(req, res, { errors = [], notice = '' } = {}) {
 
           ${lastBackup}
 
-          <h3 class="subhead">مكان النسخ</h3>
-          <p class="backup-path">${escapeHtml(backupDir)}</p>
-          <form method="post" action="/backup/folder" class="form-actions">
-            <button type="submit" class="btn btn-secondary">اختار مكان النسخ</button>
-          </form>
-
-          <h3 class="subhead">اعمل نسخة جديدة</h3>
-          <form method="post" action="/backup" class="form-actions">
-            <button type="submit" class="btn">اعمل نسخة جديدة</button>
+          <div class="backup-folder-box">
+            <div class="backup-folder-meta">
+              <span class="muted-small">مكان حفظ النسخ</span>
+              <code class="backup-path-text" dir="ltr">${escapeHtml(backupDir)}</code>
+            </div>
+            <button type="button" class="btn btn-secondary" id="open-folder-picker">اختار مكان النسخ</button>
+          </div>
+          <form method="post" action="/backup" class="backup-create-form">
+            <button type="submit" class="btn backup-create-btn">اعمل نسخة احتياطية دلوقتي</button>
           </form>
         </section>
 
         <section class="card table-card span-full" aria-labelledby="restore-title">
           <div class="card-head">
             <h2 id="restore-title">استعادة من نسخة</h2>
-            <span class="muted-small">هتستبدل البيانات الحالية</span>
+            <span class="muted-small">هتستبدل البيانات الحالية بالنسخة المختارة</span>
           </div>
+          <div class="backup-import-banner" id="import-dropzone">
+            <div class="backup-import-copy">
+              <span class="backup-import-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </span>
+              <div>
+                <h3>استيراد نسخة احتياطية من جهاز تاني أو فلاشة</h3>
+                <p class="muted-small">اختار ملف النسخة (<code>.db</code>) من الكمبيوتر أو اسحبه هنا، والبرنامج هيفحصه قبل الاستعادة.</p>
+              </div>
+            </div>
+            <div class="backup-import-actions">
+              <input type="file" id="import-backup-input" accept=".db,application/x-sqlite3,application/octet-stream" hidden>
+              <button type="button" class="btn btn-lg backup-import-btn" id="import-backup-btn">استيراد ملف نسخة من الجهاز (.db)</button>
+            </div>
+          </div>
+          <div class="alert-error" id="import-backup-error" role="alert" hidden style="margin:0 20px 16px"></div>
           ${restoreRows ? `
             <div class="table-wrap">
               <table>
@@ -560,44 +328,446 @@ function renderBackupPage(req, res, { errors = [], notice = '' } = {}) {
                   <tr>
                     <th>المكان</th>
                     <th>تاريخ النسخة</th>
-                    <th>الحجم</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>${restoreRows}</tbody>
               </table>
-            </div>` : '<div class="empty-state"><p>مفيش نسخ احتياطية لسه.</p></div>'}
+            </div>` : '<div class="empty-state"><p>مفيش نسخ احتياطية لسه. تقدر تعمل نسخة جديدة أو تستورد ملف نسخة (.db) من الجهاز.</p></div>'}
         </section>
       </div>
+
+      <dialog id="folder-picker-modal" class="shop-modal folder-picker-modal" aria-labelledby="fp-title" data-current-dir="${escapeHtml(backupDir)}">
+        <div class="modal-head">
+          <h3 id="fp-title">اختار مكان النسخ الاحتياطي</h3>
+          <button type="button" class="btn btn-small btn-secondary" data-close-fp>إغلاق</button>
+        </div>
+        <div class="fp-layout">
+          <aside class="fp-sidebar">
+            <div class="fp-section-title">أماكن سريعة</div>
+            <div id="fp-places" class="fp-places"></div>
+          </aside>
+          <div class="fp-main">
+            <div class="fp-toolbar">
+              <button type="button" class="btn btn-small btn-secondary" id="fp-up">لأعلى</button>
+              <div id="fp-breadcrumbs" class="fp-breadcrumbs" dir="ltr"></div>
+              <input type="search" id="fp-filter" placeholder="ابحث عن فولدر...">
+              <button type="button" class="btn btn-small btn-secondary" id="fp-new-toggle">+ فولدر جديد</button>
+            </div>
+            <div id="fp-new-row" class="fp-new-folder-row" hidden style="display:none">
+              <input type="text" id="fp-new-name" maxlength="80" placeholder="اسم الفولدر الجديد...">
+              <button type="button" class="btn btn-small" id="fp-new-create">إنشاء</button>
+            </div>
+            <div id="fp-error" class="fp-error" role="alert" hidden></div>
+            <div id="fp-list" class="fp-list"></div>
+          </div>
+        </div>
+        <div class="fp-footer">
+          <div class="fp-selected-wrap">
+            <span class="muted-small">الفولدر المختار:</span>
+            <code id="fp-current-path" class="fp-current-path" dir="ltr"></code>
+          </div>
+          <form method="post" action="/backup/folder" class="fp-footer-actions">
+            <input type="hidden" name="dir" id="fp-selected-dir">
+            <button type="submit" class="btn" id="fp-confirm">اختار الفولدر ده</button>
+            <button type="button" class="btn btn-secondary" data-close-fp>إلغاء</button>
+          </form>
+        </div>
+      </dialog>
+
+      <script>
+      (function () {
+        const btn = document.getElementById('import-backup-btn');
+        const input = document.getElementById('import-backup-input');
+        const dropzone = document.getElementById('import-dropzone');
+        const errBox = document.getElementById('import-backup-error');
+
+        if (btn && input) {
+          const defaultLabel = btn.textContent;
+          let uploading = false;
+
+          async function handleBackupFile(file) {
+            if (!file || uploading) return;
+            uploading = true;
+            errBox.hidden = true;
+            errBox.textContent = '';
+            btn.disabled = true;
+            btn.textContent = 'جارٍ فحص النسخة...';
+
+            try {
+              const res = await fetch('/backup/import', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/octet-stream',
+                  'X-Backup-Filename': encodeURIComponent(file.name || '')
+                },
+                body: file
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok || !data.redirect) {
+                errBox.textContent = data.error || 'الملف ده مش نسخة احتياطية صالحة للبرنامج.';
+                errBox.hidden = false;
+                btn.disabled = false;
+                btn.textContent = defaultLabel;
+                uploading = false;
+                return;
+              }
+              window.location.href = data.redirect;
+            } catch (error) {
+              errBox.textContent = 'حصل خطأ أثناء قراءة الملف. جرّب تاني.';
+              errBox.hidden = false;
+              btn.disabled = false;
+              btn.textContent = defaultLabel;
+              uploading = false;
+            }
+          }
+
+          btn.addEventListener('click', () => {
+            input.value = '';
+            input.click();
+          });
+
+          input.addEventListener('change', () => {
+            const file = input.files && input.files[0];
+            if (file) handleBackupFile(file);
+          });
+
+          if (dropzone) {
+            dropzone.addEventListener('dragover', (event) => {
+              event.preventDefault();
+              dropzone.classList.add('is-dragover');
+            });
+
+            dropzone.addEventListener('dragleave', (event) => {
+              if (!dropzone.contains(event.relatedTarget)) {
+                dropzone.classList.remove('is-dragover');
+              }
+            });
+
+            dropzone.addEventListener('drop', (event) => {
+              event.preventDefault();
+              dropzone.classList.remove('is-dragover');
+              const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+              if (file) handleBackupFile(file);
+            });
+          }
+        }
+
+        const openPickerBtn = document.getElementById('open-folder-picker');
+        const modal = document.getElementById('folder-picker-modal');
+        if (!openPickerBtn || !modal) return;
+
+        const placesEl = document.getElementById('fp-places');
+        const breadcrumbsEl = document.getElementById('fp-breadcrumbs');
+        const listEl = document.getElementById('fp-list');
+        const upBtn = document.getElementById('fp-up');
+        const filterInput = document.getElementById('fp-filter');
+        const newToggleBtn = document.getElementById('fp-new-toggle');
+        const newRow = document.getElementById('fp-new-row');
+        const newNameInput = document.getElementById('fp-new-name');
+        const newCreateBtn = document.getElementById('fp-new-create');
+        const fpError = document.getElementById('fp-error');
+        const currentPathEl = document.getElementById('fp-current-path');
+        const selectedDirInput = document.getElementById('fp-selected-dir');
+        const confirmBtn = document.getElementById('fp-confirm');
+
+        const initialBackupDir = modal.getAttribute('data-current-dir') || '';
+        let currentDir = '';
+        let parentDir = null;
+        let loadedFolders = [];
+
+        function setError(message) {
+          if (!message) {
+            fpError.hidden = true;
+            fpError.textContent = '';
+            return;
+          }
+          fpError.textContent = message;
+          fpError.hidden = false;
+        }
+
+        function setNewRowOpen(open) {
+          newRow.hidden = !open;
+          newRow.style.display = open ? 'flex' : 'none';
+          if (open) {
+            newNameInput.focus();
+          }
+        }
+
+        function renderPlaces(places) {
+          placesEl.textContent = '';
+          const activeLower = currentDir.toLowerCase();
+          for (const place of places) {
+            const placeBtn = document.createElement('button');
+            placeBtn.type = 'button';
+            placeBtn.className = 'fp-place-btn';
+            if (place.path && place.path.toLowerCase() === activeLower) {
+              placeBtn.classList.add('is-active');
+            }
+            placeBtn.textContent = place.label;
+            placeBtn.addEventListener('click', () => loadDir(place.path));
+            placesEl.appendChild(placeBtn);
+          }
+        }
+
+        function renderBreadcrumbs(crumbs) {
+          breadcrumbsEl.textContent = '';
+          crumbs.forEach((crumb, index) => {
+            if (index > 0) {
+              const sep = document.createElement('span');
+              sep.className = 'fp-crumb-sep';
+              sep.textContent = '/';
+              breadcrumbsEl.appendChild(sep);
+            }
+            const crumbBtn = document.createElement('button');
+            crumbBtn.type = 'button';
+            crumbBtn.className = 'fp-crumb';
+            crumbBtn.textContent = crumb.label;
+            crumbBtn.addEventListener('click', () => loadDir(crumb.path));
+            breadcrumbsEl.appendChild(crumbBtn);
+          });
+        }
+
+        function renderFolders() {
+          listEl.textContent = '';
+          const term = filterInput.value.trim().toLowerCase();
+          const filtered = term
+            ? loadedFolders.filter((folder) => folder.name.toLowerCase().includes(term))
+            : loadedFolders;
+
+          if (!filtered.length) {
+            const empty = document.createElement('div');
+            empty.className = 'fp-empty';
+            empty.textContent = loadedFolders.length
+              ? 'مفيش فولدرات مطابقة للبحث.'
+              : 'مفيش فولدرات فرعية هنا.';
+            listEl.appendChild(empty);
+            return;
+          }
+
+          for (const folder of filtered) {
+            const folderBtn = document.createElement('button');
+            folderBtn.type = 'button';
+            folderBtn.className = 'fp-folder-btn';
+
+            const icon = document.createElement('span');
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '📁';
+
+            const label = document.createElement('span');
+            label.textContent = folder.name;
+
+            folderBtn.appendChild(icon);
+            folderBtn.appendChild(label);
+            folderBtn.addEventListener('click', () => loadDir(folder.path));
+            listEl.appendChild(folderBtn);
+          }
+        }
+
+        async function loadDir(dir) {
+          setError('');
+          try {
+            const res = await fetch('/backup/browse?dir=' + encodeURIComponent(dir || ''));
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.current) {
+              setError(data.error || 'مقدرناش نفتح الفولدر ده.');
+              return;
+            }
+            currentDir = data.current;
+            parentDir = data.parent || null;
+            loadedFolders = Array.isArray(data.folders) ? data.folders : [];
+
+            upBtn.disabled = !parentDir;
+            currentPathEl.textContent = currentDir;
+            selectedDirInput.value = currentDir;
+            confirmBtn.disabled = !currentDir;
+            filterInput.value = '';
+
+            renderPlaces(Array.isArray(data.quickPlaces) ? data.quickPlaces : []);
+            renderBreadcrumbs(Array.isArray(data.breadcrumbs) ? data.breadcrumbs : []);
+            renderFolders();
+          } catch (error) {
+            setError('حصل خطأ أثناء عرض الفولدرات.');
+          }
+        }
+
+        async function createFolder() {
+          const name = newNameInput.value.trim();
+          setError('');
+          newCreateBtn.disabled = true;
+          try {
+            const res = await fetch('/backup/mkdir', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+              },
+              body: new URLSearchParams({ parent: currentDir, name })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.path) {
+              setError(data.error || 'مقدرناش ننشئ الفولدر هنا.');
+              return;
+            }
+            newNameInput.value = '';
+            setNewRowOpen(false);
+            await loadDir(data.path);
+          } catch (error) {
+            setError('حصل خطأ أثناء إنشاء الفولدر.');
+          } finally {
+            newCreateBtn.disabled = false;
+          }
+        }
+
+        openPickerBtn.addEventListener('click', () => {
+          setError('');
+          setNewRowOpen(false);
+          newNameInput.value = '';
+          if (typeof modal.showModal === 'function') {
+            modal.showModal();
+          } else {
+            modal.setAttribute('open', '');
+          }
+          loadDir(currentDir || initialBackupDir);
+        });
+
+        upBtn.addEventListener('click', () => {
+          if (parentDir) loadDir(parentDir);
+        });
+
+        filterInput.addEventListener('input', renderFolders);
+
+        newToggleBtn.addEventListener('click', () => {
+          setError('');
+          setNewRowOpen(newRow.hidden);
+        });
+
+        newCreateBtn.addEventListener('click', createFolder);
+        newNameInput.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            createFolder();
+          }
+        });
+
+        modal.querySelectorAll('[data-close-fp]').forEach((closeBtn) => {
+          closeBtn.addEventListener('click', () => modal.close());
+        });
+
+        modal.addEventListener('click', (event) => {
+          if (event.target === modal) modal.close();
+        });
+      })();
+      </script>
     `
   }));
 }
 
 router.get('/', (req, res) => {
-  const notice = req.query.saved === '1'
-    ? 'اتعملت النسخة الاحتياطية.'
-    : (req.query.folder === '1'
-      ? 'اتحفظ مكان النسخ.'
-      : (req.query.folder === 'cancel'
-        ? 'مفيش تغيير في مكان النسخ.'
-        : (req.query.settings === '1' ? 'اتحفظت بيانات المحل.' : '')));
+  const notice = req.query.folder === '1'
+    ? 'اتحفظ مكان النسخ.'
+    : (req.query.folder === 'cancel'
+      ? 'مفيش تغيير في مكان النسخ.'
+      : (req.query.settings === '1' ? 'اتحفظت بيانات المحل.' : ''));
   renderBackupPage(req, res, { notice });
 });
 
-router.post('/folder', async (req, res) => {
-  const selected = await chooseFolder(getBackupDir());
+router.get('/browse', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const current = resolveBrowseDir(req.query.dir);
+  const parentDir = path.dirname(current);
+  const parent = parentDir !== current ? parentDir : null;
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync(current, { withFileTypes: true });
+  } catch (error) {
+    entries = [];
+  }
+
+  const folders = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.name.startsWith('$') || entry.name === 'System Volume Information') {
+      continue;
+    }
+
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try {
+        isDir = fs.statSync(path.join(current, entry.name)).isDirectory();
+      } catch (error) {
+        isDir = false;
+      }
+    }
+
+    if (isDir) {
+      folders.push({
+        name: entry.name,
+        path: path.join(current, entry.name)
+      });
+    }
+  }
+
+  folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+  res.json({
+    current,
+    parent,
+    breadcrumbs: buildBreadcrumbs(current),
+    quickPlaces: getQuickPlaces(),
+    folders
+  });
+});
+
+router.post('/mkdir', express.json(), (req, res) => {
+  const body = req.body || {};
+  const parent = String(body.parent || '').trim();
+  const name = String(body.name || '').trim();
+
+  let parentValid = false;
+  if (parent) {
+    try {
+      parentValid = fs.statSync(parent).isDirectory();
+    } catch (error) {
+      parentValid = false;
+    }
+  }
+  if (!parentValid) {
+    return res.status(400).json({ error: 'الفولدر الأب مش موجود.' });
+  }
+
+  if (!name || name.length > 80 || name === '.' || name === '..' || /[\\/:*?"<>|]/.test(name)) {
+    return res.status(400).json({ error: 'اكتب اسم فولدر صحيح من غير رموز ممنوعة.' });
+  }
+
+  const target = path.join(path.resolve(parent), name);
+  if (fs.existsSync(target)) {
+    return res.status(400).json({ error: 'فيه فولدر بنفس الاسم موجود بالفعل.' });
+  }
+
+  try {
+    fs.mkdirSync(target);
+  } catch (error) {
+    return res.status(400).json({ error: 'مقدرناش ننشئ الفولدر هنا.' });
+  }
+
+  res.json({ path: target });
+});
+
+router.post('/folder', (req, res) => {
+  const selected = String((req.body && req.body.dir) || '').trim();
 
   if (!selected) {
     return res.redirect('/backup?folder=cancel');
   }
 
+  const resolved = path.resolve(selected);
   try {
-    if (!fs.statSync(selected).isDirectory()) throw new Error('not a directory');
+    if (!fs.statSync(resolved).isDirectory()) throw new Error('not a directory');
   } catch (error) {
     return renderBackupPage(req, res, { errors: ['المكان المختار مش موجود. جرّب تاني.'] });
   }
 
-  writeInfo({ dir: selected });
+  writeInfo({ dir: resolved });
   res.redirect('/backup?folder=1');
 });
 
@@ -637,7 +807,98 @@ router.post('/', async (req, res) => {
     });
   }
 
-  res.redirect('/backup?saved=1');
+  res.redirect('/backup');
+});
+
+router.post('/delete', (req, res) => {
+  const dir = String(req.body.dir || '');
+  const file = String(req.body.file || '');
+  const fullPath = resolveBackupPath(dir, file);
+
+  let isFile = false;
+  if (fullPath) {
+    try {
+      isFile = fs.statSync(fullPath).isFile();
+    } catch (error) {
+      isFile = false;
+    }
+  }
+
+  if (!fullPath || !isFile) {
+    return renderBackupPage(req, res, { errors: ['النسخة مش موجودة.'] });
+  }
+
+  try {
+    fs.rmSync(fullPath);
+  } catch (error) {
+    console.error(error);
+    return renderBackupPage(req, res, { errors: ['مقدرناش نحذف النسخة. اتأكد إنها مش مفتوحة في برنامج تاني.'] });
+  }
+
+  res.redirect('/backup');
+});
+
+router.post('/import', express.raw({ type: 'application/octet-stream', limit: '200mb' }), (req, res) => {
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    return res.status(400).json({ error: 'اختار ملف نسخة احتياطية الأول.' });
+  }
+
+  const tempName = `import-check-${localStamp()}-${Math.random().toString(16).slice(2)}.db`;
+  const tempPath = path.join(dataDir, tempName);
+
+  try {
+    fs.writeFileSync(tempPath, req.body);
+    validateBackup(tempPath);
+  } catch (error) {
+    removeIfExists(tempPath);
+    removeIfExists(`${tempPath}-wal`);
+    removeIfExists(`${tempPath}-shm`);
+    return res.status(400).json({ error: 'الملف ده مش نسخة احتياطية صالحة للبرنامج.' });
+  }
+
+  const backupDir = getBackupDir();
+  try {
+    fs.mkdirSync(backupDir, { recursive: true });
+  } catch (error) {
+    removeIfExists(tempPath);
+    removeIfExists(`${tempPath}-wal`);
+    removeIfExists(`${tempPath}-shm`);
+    return res.status(500).json({ error: 'مقدرناش نجهّز فولدر النسخ الاحتياطي.' });
+  }
+
+  let requestedName = '';
+  try {
+    requestedName = path.basename(decodeURIComponent(String(req.get('x-backup-filename') || '')));
+  } catch (error) {
+    requestedName = '';
+  }
+
+  let fileName = requestedName;
+  if (!BACKUP_PATTERN.test(fileName) || fs.existsSync(path.join(backupDir, fileName))) {
+    const stamp = localStamp();
+    fileName = `shop-backup-${stamp}.db`;
+    let counter = 2;
+    while (fs.existsSync(path.join(backupDir, fileName))) {
+      fileName = `shop-backup-${stamp}-${counter}.db`;
+      counter += 1;
+    }
+  }
+
+  const destination = path.join(backupDir, fileName);
+  try {
+    fs.copyFileSync(tempPath, destination);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ error: 'مقدرناش نحفظ النسخة المستوردة في فولدر النسخ.' });
+  } finally {
+    removeIfExists(tempPath);
+    removeIfExists(`${tempPath}-wal`);
+    removeIfExists(`${tempPath}-shm`);
+  }
+
+  res.json({
+    redirect: `/backup/restore?dir=${encodeURIComponent(backupDir)}&file=${encodeURIComponent(fileName)}`
+  });
 });
 
 router.get('/restore', (req, res) => {
@@ -660,26 +921,31 @@ router.get('/restore', (req, res) => {
       <header class="page-head">
         <div>
           <h1>استعادة نسخة احتياطية</h1>
-          <p class="muted">راجع النسخة قبل ما تأكد.</p>
+          <p class="muted">راجع تفاصيل النسخة قبل تأكيد الاستعادة.</p>
         </div>
       </header>
 
-      <section class="card">
-        <div class="alert-warning">
-          الاستعادة هتستبدل كل بيانات المحل الحالية بالنسخة دي. لو مش متأكد، اعمل نسخة احتياطية الأول.
+      <section class="card restore-card" style="margin-inline:auto">
+        <div class="restore-callout">
+          <strong>تحذير قبل الاستعادة:</strong> الاستعادة هتستبدل كل بيانات المحل الحالية بالنسخة دي.
         </div>
 
-        <div class="info-grid">
-          <div><span class="muted-small">المكان</span><strong>${escapeHtml(location)}</strong></div>
+        <p class="restore-safety-note">
+          أمان إضافي: البرنامج بياخد نسخة أمان من بياناتك الحالية تلقائيًا قبل ما يبدّلها.
+        </p>
+
+        <div class="restore-meta-grid">
           <div><span class="muted-small">تاريخ النسخة</span><strong>${escapeHtml(backupLabel(file))}</strong></div>
+          <div><span class="muted-small">اسم الملف</span><strong dir="ltr">${escapeHtml(file)}</strong></div>
+          <div><span class="muted-small">المكان</span><strong dir="ltr">${escapeHtml(location)}</strong></div>
           <div><span class="muted-small">الحجم</span><strong>${formatSize(stats.size)}</strong></div>
         </div>
 
-        <form method="post" action="/backup/restore" class="form-actions">
+        <form method="post" action="/backup/restore" class="restore-actions">
           <input type="hidden" name="dir" value="${escapeHtml(location)}">
           <input type="hidden" name="file" value="${escapeHtml(file)}">
-          <button type="submit" class="btn">أيوه، استعيد النسخة</button>
-          <a class="btn btn-secondary" href="/backup">رجوع</a>
+          <button type="submit" class="btn">أيوه، استعيد النسخة دي</button>
+          <a class="btn btn-secondary" href="/backup">إلغاء ورجوع للإعدادات</a>
         </form>
       </section>
     `
@@ -718,15 +984,11 @@ router.post('/restore', async (req, res) => {
     active: '/backup',
     settings: res.locals.settings,
     content: `
-      <header class="page-head">
-        <div>
-          <h1>تم تجهيز الاستعادة</h1>
-        </div>
-      </header>
-
-      <div class="card empty-state">
-        <p>البرنامج هيقفل لوحده دلوقتي. افتحه تاني من الاختصار وهتلاقي بيانات النسخة.</p>
-      </div>
+      <section class="card restore-done-card" style="margin-inline:auto">
+        <div class="restore-done-badge" aria-hidden="true">✓</div>
+        <h1>تم تجهيز الاستعادة بنجاح</h1>
+        <p class="muted">البرنامج هيقفل لوحده خلال لحظات. افتحه تاني من الاختصار وهتلاقي كل بيانات النسخة شغالة.</p>
+      </section>
     `
   }));
 

@@ -7,7 +7,7 @@ const { formatMoney } = require('../lib/money');
 const { getBackupReminder } = require('../lib/backup');
 const { getSafeBalances } = require('../services/safesService');
 const { getInventoryValue, listLowStockProducts } = require('../services/productsService');
-const { getCustomerDebtTotal } = require('../services/customersService');
+const { listCustomers } = require('../services/customersService');
 const { getSupplierDebtTotal } = require('../services/suppliersService');
 const { getTodayActivity } = require('../services/reportsService');
 const { listRecentSales } = require('../services/salesService');
@@ -44,7 +44,8 @@ router.get('/', (req, res) => {
 
   const safes = getSafeBalances();
   const today = getTodayActivity(todayInput());
-  const customerDebt = getCustomerDebtTotal();
+  const customers = listCustomers();
+  const customerDebt = customers.reduce((sum, c) => sum + Math.max(c.balance, 0), 0);
   const supplierDebt = getSupplierDebtTotal();
   const inventoryValue = getInventoryValue();
   const recentSales = listRecentSales(6);
@@ -52,8 +53,8 @@ router.get('/', (req, res) => {
   const backupReminder = renderBackupReminder(getBackupReminder());
 
   const recentSalesRows = recentSales.map((s) => {
-    const paid = s.paid_cash + s.paid_wallet;
-    const remaining = s.total - paid;
+    const paid = s.paid_cash + s.paid_wallet + (s.later_paid || 0);
+    const remaining = Math.max(0, s.total - paid - (s.returned_credit || 0));
     const statusBadge = remaining <= 0
       ? '<span class="status-pill is-paid">مدفوعة</span>'
       : `<span class="status-pill is-due">متبقي ${formatMoney(remaining)}</span>`;

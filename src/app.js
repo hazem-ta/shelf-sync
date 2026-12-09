@@ -10,6 +10,7 @@ const returnsRouter = require('./routes/returns');
 const safesRouter = require('./routes/safes');
 const reportsRouter = require('./routes/reports');
 const backupRouter = require('./routes/backup');
+const searchRouter = require('./routes/search');
 const pagesRouter = require('./routes/pages');
 const { renderPage, renderErrorPage } = require('./lib/layout');
 const { getSettings } = require('./lib/settings');
@@ -93,6 +94,7 @@ app.use('/safes', safesRouter);
 app.get('/expenses', (req, res) => res.redirect('/safes?tab=expenses'));
 app.use('/reports', reportsRouter);
 app.use('/backup', backupRouter);
+app.use(searchRouter);
 app.use(pagesRouter);
 
 app.post('/shutdown', (req, res) => {

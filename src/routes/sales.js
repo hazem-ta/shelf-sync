@@ -23,11 +23,14 @@ function renderSalesList(req, res, { search = '', status = 'all' } = {}) {
   const sales = salesService.listSales({ search, status });
 
   const rows = sales.map((s) => {
-    const paid = s.paid_cash + s.paid_wallet;
-    const remaining = s.total - paid;
+    const paidCashTotal = s.paid_cash + (s.later_paid_cash || 0);
+    const paidWalletTotal = s.paid_wallet + (s.later_paid_wallet || 0);
+    const paid = paidCashTotal + paidWalletTotal;
+    // Clamp at 0 because settlementMode='account' can apply return credit to older account debt.
+    const remaining = Math.max(0, s.total - paid - (s.returned_credit || 0));
     const safeChips = [
-      s.paid_cash > 0 ? renderSafeBadge('cash', { text: `كاش ${formatMoney(s.paid_cash)}` }) : '',
-      s.paid_wallet > 0 ? renderSafeBadge('wallet', { text: `محفظة ${formatMoney(s.paid_wallet)}` }) : ''
+      paidCashTotal > 0 ? renderSafeBadge('cash', { text: `كاش ${formatMoney(paidCashTotal)}` }) : '',
+      paidWalletTotal > 0 ? renderSafeBadge('wallet', { text: `محفظة ${formatMoney(paidWalletTotal)}` }) : ''
     ].filter(Boolean);
     const safeCell = safeChips.length
       ? `<div class="safe-inline-list">${safeChips.join('')}</div>`
@@ -36,11 +39,11 @@ function renderSalesList(req, res, { search = '', status = 'all' } = {}) {
     return `
       <tr>
         <td><strong>${escapeHtml(s.invoice_no)}</strong></td>
-        <td>${escapeHtml(displayDate(s.sale_date))}</td>
+        <td data-sort-value="${escapeHtml(s.sale_date)}">${escapeHtml(displayDate(s.sale_date))}</td>
         <td>${s.customer_id ? `<a class="link" href="/customers/${s.customer_id}">${escapeHtml(s.customer_name)}</a><div class="muted-small">${escapeHtml(s.customer_phone)}</div>` : 'عميل نقدي (طياري)'}</td>
-        <td class="money">${formatMoney(s.total)}</td>
-        <td>${safeCell}</td>
-        <td class="money">${formatMoney(remaining)}</td>
+        <td class="money" data-sort-value="${s.total}">${formatMoney(s.total)}</td>
+        <td data-sort-value="${paid}">${safeCell}</td>
+        <td class="money" data-sort-value="${remaining}">${formatMoney(remaining)}</td>
         <td class="row-actions">
           <a class="link" href="/sales/${s.id}">تفاصيل</a>
           <a class="link" href="/sales/${s.id}/print" target="_blank">طباعة</a>
@@ -76,25 +79,28 @@ function renderSalesList(req, res, { search = '', status = 'all' } = {}) {
             ${status === 'open' ? '<input type="hidden" name="status" value="open">' : ''}
             <input type="search" name="q" value="${escapeHtml(search)}" placeholder="ابحث برقم الفاتورة أو اسم/موبايل العميل...">
             <button type="submit" class="btn btn-small btn-secondary">بحث</button>
+            ${search ? `<a class="btn btn-small btn-secondary" href="/sales${status === 'open' ? '?status=open' : ''}">الكل</a>` : ''}
           </form>
         </div>
         ${sales.length ? `
           <div class="table-wrap">
-            <table>
+            <table data-sortable>
               <thead>
                 <tr>
-                  <th>رقم الفاتورة</th>
-                  <th>التاريخ</th>
-                  <th>العميل</th>
-                  <th>الصافي</th>
-                  <th>المدفوع</th>
-                  <th>المتبقي</th>
+                  <th data-sort="text">رقم الفاتورة</th>
+                  <th data-sort="date">التاريخ</th>
+                  <th data-sort="text">العميل</th>
+                  <th data-sort="number">الصافي</th>
+                  <th data-sort="number">المدفوع</th>
+                  <th data-sort="number">المتبقي</th>
                   <th></th>
                 </tr>
               </thead>
               <tbody>${rows}</tbody>
             </table>
-          </div>` : '<div class="empty-state"><p>مفيش فواتير بيع مطابقة لسه.</p><a class="btn" href="/sales/new">أول فاتورة بيع</a></div>'}
+          </div>` : (search
+          ? '<div class="empty-state"><p>مفيش فواتير بيع مطابقة للبحث.</p><a class="btn btn-secondary" href="/sales">امسح البحث</a></div>'
+          : '<div class="empty-state"><p>مفيش فواتير بيع مطابقة لسه.</p><a class="btn" href="/sales/new">أول فاتورة بيع</a></div>')}
       </section>
     `
   }));
@@ -228,9 +234,10 @@ function renderSaleForm(req, res, { form = {}, errors = [] } = {}) {
 
           ${paySection.html}
 
-          <div class="form-actions invoice-submit-bar">
+          <div class="invoice-sticky-foot" aria-label="ملخص الفاتورة">
+            <div class="sticky-metric"><span>الصافي</span><strong id="sticky-total">0.00 ج.م</strong></div>
+            <div class="sticky-metric is-remaining"><span>المتبقي</span><strong id="sticky-remaining">0.00 ج.م</strong></div>
             <button type="submit" class="btn">حفظ الفاتورة</button>
-            <a class="btn btn-secondary" href="/sales">رجوع</a>
           </div>
         </form>
 
@@ -239,9 +246,9 @@ function renderSaleForm(req, res, { form = {}, errors = [] } = {}) {
 
       ${renderDefineMajorModal(units)}
 
-      <dialog id="quick-party-modal" class="shop-modal" data-endpoint="/customers/quick" data-select="customer_id">
+      <dialog id="quick-party-modal" class="shop-modal" data-endpoint="/customers/quick" data-select="customer_id" aria-labelledby="qp-title">
         <div class="modal-head">
-          <h3>إضافة عميل جديد سريع</h3>
+          <h3 id="qp-title">إضافة عميل جديد سريع</h3>
           <button type="button" class="btn btn-small btn-secondary" data-close-modal>إغلاق</button>
         </div>
         <div class="form">
@@ -266,8 +273,11 @@ function renderSaleDetail(req, res, saleId) {
 
   const items = salesService.getSaleItems(sale.id);
   const returns = returnsService.listSaleReturns().filter((r) => r.sale_id === sale.id);
-  const paid = sale.paid_cash + sale.paid_wallet;
-  const remaining = sale.total - paid;
+  const payments = salesService.listSalePayments(sale.id);
+  const paidAtSale = sale.paid_cash + sale.paid_wallet;
+  const laterPaid = sale.later_paid || 0;
+  const paid = paidAtSale + laterPaid;
+  const remaining = Math.max(0, sale.total - paid - (sale.returned_credit || 0));
   const saved = req.query.saved === '1';
 
   const rows = items.map((item) => `
@@ -292,6 +302,15 @@ function renderSaleDetail(req, res, saleId) {
       <td>${r.refund > 0 ? renderSafeBadge(r.refund_safe) : '—'}</td>
     </tr>`).join('');
 
+  const paymentRows = payments.map((p) => `
+    <tr${p.cancelled_at ? ' class="is-cancelled"' : ''}>
+      <td>${escapeHtml(displayDate(p.paid_at))}</td>
+      <td>${renderSafeBadge(p.safe)}</td>
+      <td class="money">${formatMoney(p.amount)}</td>
+      <td>${p.note ? escapeHtml(p.note) : '—'}</td>
+      <td>${p.cancelled_at ? '<span class="badge-cancelled">ملغي</span>' : '<span class="status-pill is-paid">سارية</span>'}</td>
+    </tr>`).join('');
+
   return renderPage({
     title: `فاتورة بيع ${sale.invoice_no}`,
     active: '/sales',
@@ -303,6 +322,7 @@ function renderSaleDetail(req, res, saleId) {
           <p class="muted">${sale.customer_id ? `${escapeHtml(sale.customer_name)} (${escapeHtml(sale.customer_phone)})` : 'عميل نقدي (طياري)'}</p>
         </div>
         <div class="page-actions">
+          ${remaining > 0 && sale.customer_id ? `<a class="btn" href="/customers/${sale.customer_id}?sale_id=${sale.id}#record-payment">تسجيل دفعة</a>` : ''}
           <a class="btn" href="/sales/${sale.id}/print" target="_blank">طباعة A4</a>
           <a class="btn btn-secondary" href="/returns/sales/new?sale_id=${sale.id}">تسجيل مرتجع بيع</a>
           <a class="btn btn-secondary" href="/sales/new">فاتورة بيع جديدة</a>
@@ -326,8 +346,9 @@ function renderSaleDetail(req, res, saleId) {
           <div><span class="muted-small">إجمالي الأصناف</span><strong class="money">${formatMoney(sale.subtotal)}</strong></div>
           <div><span class="muted-small">الخصم</span><strong class="money">${formatMoney(sale.discount)}</strong></div>
           <div><span class="muted-small">صافي الفاتورة</span><strong class="money">${formatMoney(sale.total)}</strong></div>
-          <div><span class="muted-small">مدفوع كاش</span><strong class="money">${formatMoney(sale.paid_cash)}</strong></div>
-          <div><span class="muted-small">مدفوع محفظة</span><strong class="money">${formatMoney(sale.paid_wallet)}</strong></div>
+          <div><span class="muted-small">مدفوع كاش</span><strong class="money">${formatMoney(sale.paid_cash + (sale.later_paid_cash || 0))}</strong></div>
+          <div><span class="muted-small">مدفوع محفظة</span><strong class="money">${formatMoney(sale.paid_wallet + (sale.later_paid_wallet || 0))}</strong></div>
+          <div><span class="muted-small">دفعات سداد لاحقة</span><strong class="money">${formatMoney(laterPaid)}</strong></div>
           <div><span class="muted-small">المتبقي</span><strong class="money">${formatMoney(remaining)}</strong></div>
         </div>
         ${sale.note ? `<p class="muted" style="margin-top:14px">ملاحظة: ${escapeHtml(sale.note)}</p>` : ''}
@@ -367,6 +388,25 @@ function renderSaleDetail(req, res, saleId) {
                 </tr>
               </thead>
               <tbody>${returnRows}</tbody>
+            </table>
+          </div>
+        </section>` : ''}
+
+      ${payments.length ? `
+        <section class="card table-card">
+          <div class="card-head"><h2>دفعات السداد على الفاتورة</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>التاريخ</th>
+                  <th>الخزنة</th>
+                  <th>المبلغ</th>
+                  <th>ملاحظة</th>
+                  <th>الحالة</th>
+                </tr>
+              </thead>
+              <tbody>${paymentRows}</tbody>
             </table>
           </div>
         </section>` : ''}
@@ -412,21 +452,34 @@ router.post('/', (req, res) => {
     const priceRaw = String(prices[i] ?? '').trim();
 
     if (!productId && !qtyRaw && !priceRaw) continue;
-    form.lines.push({ product_id: productId, unit_type: unitType, qty: qtyRaw, unit_price: priceRaw });
+    const lineErrors = {};
+    let hasLineError = false;
+
+    if (!productId) {
+      lineErrors.product_id = true;
+      lineErrors.message = 'اختار الصنف.';
+      errors.push('اختار الصنف في كل سطر مملوء.');
+      hasLineError = true;
+    }
 
     const qty = parseWholeQty(qtyRaw, { min: 1 });
     if (qty === null) {
+      lineErrors.qty = true;
+      lineErrors.message = lineErrors.message || 'الكمية لازم تكون عدد صحيح 1 على الأقل.';
       errors.push('الكمية في كل سطر لازم تكون عدد صحيح 1 على الأقل (مفيش كسور).');
-      continue;
+      hasLineError = true;
     }
 
     const unitPrice = parseMoney(priceRaw);
     if (unitPrice === null || unitPrice <= 0) {
+      lineErrors.unit_price = true;
+      lineErrors.message = lineErrors.message || 'اكتب سعر بيع أكبر من صفر.';
       errors.push('اكتب سعر بيع صحيح أكبر من صفر في كل سطر.');
-      continue;
+      hasLineError = true;
     }
 
-    lines.push({ productId, unitType, qty, unitPrice });
+    form.lines.push({ product_id: productId, unit_type: unitType, qty: qtyRaw, unit_price: priceRaw, errors: hasLineError ? lineErrors : null });
+    if (!hasLineError) lines.push({ productId, unitType, qty, unitPrice });
   }
 
   const discount = form.discount === '' ? 0 : parseMoney(form.discount);
@@ -437,8 +490,9 @@ router.post('/', (req, res) => {
   if (paidCash === null || paidCash < 0) errors.push('اكتب المبلغ المدفوع من الكاش صح.');
   if (paidWallet === null || paidWallet < 0) errors.push('اكتب المبلغ المدفوع من المحفظة صح.');
 
-  if (errors.length) {
-    return renderSaleForm(req, res, { form, errors });
+  const uniqueErrors = [...new Set(errors)];
+  if (uniqueErrors.length) {
+    return renderSaleForm(req, res, { form, errors: uniqueErrors });
   }
 
   try {
@@ -471,8 +525,8 @@ router.get('/:id/print', (req, res, next) => {
   const items = salesService.getSaleItems(sale.id);
   const settings = res.locals.settings;
   const shopName = settings.shop_name || 'إدارة المحل';
-  const paid = sale.paid_cash + sale.paid_wallet;
-  const remaining = sale.total - paid;
+  const paid = sale.paid_cash + sale.paid_wallet + (sale.later_paid || 0);
+  const remaining = Math.max(0, sale.total - paid - (sale.returned_credit || 0));
 
   const rows = items.map((item) => `
     <tr>

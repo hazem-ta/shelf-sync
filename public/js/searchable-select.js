@@ -1,4 +1,6 @@
 (function () {
+  let comboUid = 0;
+
   function normalizeArabic(value) {
     return String(value ?? '')
       .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
@@ -12,9 +14,30 @@
       .toLowerCase();
   }
 
+  function getSelectLabel(select) {
+    const labelEl = select.closest('label');
+    if (labelEl) {
+      const parts = [];
+      labelEl.childNodes.forEach((node) => {
+        if (node.nodeType === Node.TEXT_NODE) {
+          parts.push(node.textContent);
+        } else if (node.nodeType === Node.ELEMENT_NODE && node.classList.contains('field-label')) {
+          parts.push(node.textContent);
+        }
+      });
+      const text = parts.join(' ').replace(/\s+/g, ' ').replace(/\s*\*+\s*$/, '').trim();
+      if (text) return text;
+    }
+    return select.dataset.placeholder || 'بحث واختيار';
+  }
+
   function enhanceSelect(select) {
     if (!select || select.dataset.searchableReady === '1') return;
     select.dataset.searchableReady = '1';
+
+    const uid = ++comboUid;
+    const listId = 'combo-list-' + uid;
+    const ariaLabel = getSelectLabel(select);
 
     const wrap = document.createElement('div');
     wrap.className = 'combo-wrap';
@@ -24,10 +47,17 @@
     input.className = 'combo-input';
     input.autocomplete = 'off';
     input.placeholder = select.dataset.placeholder || 'اكتب للبحث أو اختار...';
+    input.setAttribute('aria-label', ariaLabel);
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-expanded', 'false');
+    input.setAttribute('aria-controls', listId);
     input.setAttribute('aria-autocomplete', 'list');
 
     const list = document.createElement('div');
+    list.id = listId;
     list.className = 'combo-list';
+    list.setAttribute('role', 'listbox');
+    list.setAttribute('aria-label', ariaLabel);
     list.hidden = true;
 
     select.classList.add('combo-native');
@@ -81,6 +111,7 @@
         window.addEventListener('scroll', positionList, { capture: true, passive: true });
         window.addEventListener('resize', positionList);
       }
+      input.setAttribute('aria-expanded', 'true');
       positionList();
     }
 
@@ -90,6 +121,8 @@
         window.removeEventListener('scroll', positionList, { capture: true });
         window.removeEventListener('resize', positionList);
       }
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
     }
 
     function syncInputFromSelect() {
@@ -116,10 +149,13 @@
           : 'مفيش نتائج مطابقة';
         list.appendChild(empty);
       } else {
-        opts.slice(0, 80).forEach((opt) => {
+        opts.slice(0, 80).forEach((opt, idx) => {
           const item = document.createElement('button');
           item.type = 'button';
+          item.id = 'combo-opt-' + uid + '-' + idx;
           item.className = 'combo-item' + (opt.value === select.value ? ' is-selected' : '');
+          item.setAttribute('role', 'option');
+          item.setAttribute('aria-selected', opt.value === select.value ? 'true' : 'false');
           item.textContent = opt.textContent;
           item.dataset.value = opt.value;
           item.addEventListener('mousedown', (e) => {
@@ -150,7 +186,10 @@
         el.classList.toggle('is-active', idx === index);
       });
       if (items[index]) {
+        input.setAttribute('aria-activedescendant', items[index].id);
         items[index].scrollIntoView({ block: 'nearest' });
+      } else {
+        input.removeAttribute('aria-activedescendant');
       }
     }
 

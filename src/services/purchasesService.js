@@ -13,7 +13,10 @@ function listPurchases({ search = '', status = 'all' } = {}) {
       s.company AS supplier_company,
       s.phone AS supplier_phone,
       (SELECT COUNT(*) FROM purchase_items pi WHERE pi.purchase_id = p.id) AS items_count,
-      (SELECT COALESCE(SUM(pr.total), 0) FROM purchase_returns pr WHERE pr.purchase_id = p.id) AS returned_total
+      (SELECT COALESCE(SUM(pr.credit), 0) FROM purchase_returns pr WHERE pr.purchase_id = p.id) AS returned_credit,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.cancelled_at IS NULL) AS later_paid,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.safe = 'cash' AND sp.cancelled_at IS NULL) AS later_paid_cash,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.safe = 'wallet' AND sp.cancelled_at IS NULL) AS later_paid_wallet
     FROM purchases p
     JOIN suppliers s ON s.id = p.supplier_id
     ORDER BY p.id DESC
@@ -22,8 +25,9 @@ function listPurchases({ search = '', status = 'all' } = {}) {
   const query = normalizeName(search);
 
   return rows.filter((row) => {
-    const paid = row.paid_cash + row.paid_wallet;
-    const remaining = row.total - paid;
+    const paid = row.paid_cash + row.paid_wallet + row.later_paid;
+    // Note: with settlementMode='account', credit can exceed this invoice's remaining; > 0 matches return-form open debt.
+    const remaining = row.total - paid - row.returned_credit;
     if (status === 'open' && remaining <= 0) return false;
     if (!query) return true;
 
@@ -37,7 +41,11 @@ function getPurchase(id) {
   if (!Number.isInteger(purchaseId)) return null;
 
   return db.prepare(`
-    SELECT p.*, s.name AS supplier_name, s.company AS supplier_company, s.phone AS supplier_phone
+    SELECT p.*, s.name AS supplier_name, s.company AS supplier_company, s.phone AS supplier_phone,
+      (SELECT COALESCE(SUM(pr.credit), 0) FROM purchase_returns pr WHERE pr.purchase_id = p.id) AS returned_credit,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.cancelled_at IS NULL) AS later_paid,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.safe = 'cash' AND sp.cancelled_at IS NULL) AS later_paid_cash,
+      (SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp WHERE sp.purchase_id = p.id AND sp.safe = 'wallet' AND sp.cancelled_at IS NULL) AS later_paid_wallet
     FROM purchases p
     JOIN suppliers s ON s.id = p.supplier_id
     WHERE p.id = ?
@@ -197,8 +205,6 @@ function createPurchase({
       WHERE id = ?
     `);
 
-    const priceWarnings = [];
-
     for (const line of preparedLines) {
       const currentProduct = getProduct(line.productId);
       if (!currentProduct) throw domainError('فيه منتج مش موجود.');
@@ -227,32 +233,32 @@ function createPurchase({
         }
       } else {
         newMajorPurchase = line.unitPrice;
+        // Integer piastres: round major-unit cost to nearest piastre (min 1) when deriving minor unit cost.
         newMinorPurchase = Math.max(1, Math.round(line.unitPrice / currentProduct.major_factor));
       }
 
       updateStockAndCost.run(line.baseQty, newMinorPurchase, newMajorPurchase, currentProduct.id);
-
-      if (
-        newMinorPurchase >= currentProduct.minor_sale_price
-        || (currentProduct.major_unit_id && newMajorPurchase >= currentProduct.major_sale_price)
-      ) {
-        priceWarnings.push({
-          productId: currentProduct.id,
-          productName: currentProduct.name,
-          newPurchasePrice: line.unitPrice,
-          unitLabel: line.unitLabel,
-          currentSalePrice: line.unitType === 'major' ? currentProduct.major_sale_price : currentProduct.minor_sale_price
-        });
-      }
     }
 
-    return { purchaseId, priceWarnings };
+    return { purchaseId };
   })();
+}
+
+function listPurchasePayments(purchaseId) {
+  const id = Number(purchaseId);
+  if (!Number.isInteger(id)) return [];
+  return db.prepare(`
+    SELECT *
+    FROM supplier_payments
+    WHERE purchase_id = ?
+    ORDER BY paid_at DESC, id DESC
+  `).all(id);
 }
 
 module.exports = {
   listPurchases,
   getPurchase,
   getPurchaseItems,
+  listPurchasePayments,
   createPurchase
 };

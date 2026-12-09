@@ -181,7 +181,7 @@ function renderSaleReturnForm(req, res, { saleId = null, form = {}, errors = [] 
   if (context) {
     const { sale, items, remainingItems, remainingSaleTotal, partyBalance, invoiceOpenDebt, hasOlderAccountDebt } = context;
     const safes = getSafeBalances();
-    const paid = sale.paid_cash + sale.paid_wallet;
+    const paid = sale.paid_cash + sale.paid_wallet + (sale.later_paid || 0);
 
     if (!remainingItems.length) {
       details = '<div class="card empty-state"><p>كل أصناف الفاتورة دي اتارجعت بالفعل.</p></div>';
@@ -369,7 +369,7 @@ function renderPurchaseReturnForm(req, res, { purchaseId = null, form = {}, erro
   if (context) {
     const { purchase, items, remainingItems, remainingPurchaseTotal, partyBalance, invoiceOpenDebt, hasOlderAccountDebt } = context;
     const safes = getSafeBalances();
-    const paid = purchase.paid_cash + purchase.paid_wallet;
+    const paid = purchase.paid_cash + purchase.paid_wallet + (purchase.later_paid || 0);
 
     if (!remainingItems.length) {
       details = '<div class="card empty-state"><p>مفيش أصناف متبقية ينفع ترجعها للمورد (أو المخزون اتباع).</p></div>';

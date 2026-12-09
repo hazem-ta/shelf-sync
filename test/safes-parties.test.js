@@ -82,8 +82,28 @@ describe('Multi-safe non-negative invariants, transfers, and party statements', 
       suppliersService.createSupplier({ name: 'تاجر', phone: '01122334455', company: 'أخرى' });
     }, (err) => Boolean(err.userMessage));
 
+    assert.throws(() => {
+      customersService.recordCustomerPayment({
+        customerId: c1.id,
+        amount: 20000,
+        safe: 'wallet',
+        paidAt: '2026-12-02',
+        note: 'بدون تحديد فاتورة'
+      });
+    }, (err) => Boolean(err.userMessage));
+
+    assert.throws(() => {
+      suppliersService.recordSupplierPayment({
+        supplierId: s1.id,
+        amount: 15000,
+        safe: 'cash',
+        paidAt: '2026-12-02'
+      });
+    }, (err) => Boolean(err.userMessage));
+
     customersService.recordCustomerPayment({
       customerId: c1.id,
+      forOpeningBalance: true,
       amount: 20000,
       safe: 'wallet',
       paidAt: '2026-12-02',
@@ -92,10 +112,31 @@ describe('Multi-safe non-negative invariants, transfers, and party statements', 
 
     suppliersService.recordSupplierPayment({
       supplierId: s1.id,
+      forOpeningBalance: true,
       amount: 15000,
       safe: 'cash',
       paidAt: '2026-12-02'
     });
+
+    assert.throws(() => {
+      customersService.recordCustomerPayment({
+        customerId: c1.id,
+        forOpeningBalance: true,
+        amount: 35000,
+        safe: 'wallet',
+        paidAt: '2026-12-02'
+      });
+    }, (err) => Boolean(err.userMessage));
+
+    assert.throws(() => {
+      suppliersService.recordSupplierPayment({
+        supplierId: s1.id,
+        forOpeningBalance: true,
+        amount: 30000,
+        safe: 'cash',
+        paidAt: '2026-12-02'
+      });
+    }, (err) => Boolean(err.userMessage));
 
     assert.equal(customersService.getCustomerBalance(c1.id), 30000);
     assert.equal(suppliersService.getSupplierBalance(s1.id), 25000);

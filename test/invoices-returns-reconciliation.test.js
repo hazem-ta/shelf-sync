@@ -76,8 +76,9 @@ describe('End-to-end commercial flows, return settlement rules, and 5-equation r
       paidWallet: 30000
     });
 
-    assert.equal(purchaseRes.priceWarnings.length, 1);
-    assert.equal(purchaseRes.priceWarnings[0].productId, socket.id);
+    assert.equal(typeof purchaseRes.purchaseId, 'number');
+    assert.equal(productsService.getProduct(wire.id).minor_purchase_price, 1000);
+    assert.equal(productsService.getProduct(socket.id).minor_purchase_price, 7500);
     assert.equal(productsService.getProduct(wire.id).stock_qty, 200);
     assert.equal(productsService.getProduct(socket.id).stock_qty, 10);
     assert.equal(suppliersService.getSupplierBalance(supplier.id), 170000);
@@ -244,5 +245,407 @@ describe('End-to-end commercial flows, return settlement rules, and 5-equation r
     assert.equal(summary.grossProfit, 32000);
     assert.equal(summary.expensesTotal, 8000);
     assert.equal(summary.netProfit, 24000);
+  });
+
+  it('tracks returned_credit in open filters and invoice details for sales and purchases', () => {
+    const piece = unitsService.listUnits().find((u) => u.name === 'قطعة');
+    const supplier = suppliersService.createSupplier({
+      name: 'مورد المرتجعات',
+      company: 'شركة النور',
+      phone: '01099887766',
+      openingBalance: 0
+    });
+    const customer = customersService.createCustomer({
+      name: 'عميل المرتجعات',
+      phone: '01199887766',
+      openingBalance: 0
+    });
+    const product = productsService.createProduct({
+      name: 'مفتاح كهرباء',
+      company: 'سانشي',
+      mainSupplierId: supplier.id,
+      minorUnitId: piece.id,
+      minorPurchasePrice: 1000,
+      minorSalePrice: 2000
+    });
+    // Stock 20 pieces via paid-later purchase (or paid later in same test)
+    const stockPurchase = purchasesService.createPurchase({
+      supplierId: supplier.id,
+      invoiceNo: 'INIT-RET-1',
+      purchaseDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 20, unitPrice: 1000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+
+    // Unpaid sale of 10 pieces = 200.00 EGP (20000 piastres)
+    const sale = salesService.createSale({
+      customerId: customer.id,
+      saleDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 10 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    const saleItems = salesService.getSaleItems(sale.saleId);
+
+    // Partial return of 3 pieces = 60.00 EGP (6000 piastres)
+    returnsService.createSaleReturn({
+      saleId: sale.saleId,
+      returnDate: '2026-12-05',
+      lines: [{ saleItemId: saleItems[0].id, qty: 3 }],
+      settlementMode: 'invoice'
+    });
+
+    let openSales = salesService.listSales({ status: 'open' });
+    let openSaleRow = openSales.find((s) => s.id === sale.saleId);
+    assert.ok(openSaleRow);
+    assert.equal(openSaleRow.returned_credit, 6000);
+    assert.equal(openSaleRow.total - openSaleRow.paid_cash - openSaleRow.paid_wallet - openSaleRow.returned_credit, 14000);
+    assert.equal(salesService.getSale(sale.saleId).returned_credit, 6000);
+
+    // Return remaining 7 pieces = 140.00 EGP (14000 piastres)
+    returnsService.createSaleReturn({
+      saleId: sale.saleId,
+      returnDate: '2026-12-05',
+      lines: [{ saleItemId: saleItems[0].id, qty: 7 }],
+      settlementMode: 'invoice'
+    });
+
+    openSales = salesService.listSales({ status: 'open' });
+    assert.equal(openSales.some((s) => s.id === sale.saleId), false);
+    assert.equal(salesService.getSale(sale.saleId).returned_credit, 20000);
+    assert.equal(customersService.getCustomerBalance(customer.id), 0);
+
+    // Unpaid purchase of 10 pieces = 100.00 EGP (10000 piastres)
+    const purchase = purchasesService.createPurchase({
+      supplierId: supplier.id,
+      invoiceNo: 'RET-P-1',
+      purchaseDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 10, unitPrice: 1000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    const purchaseItems = purchasesService.getPurchaseItems(purchase.purchaseId);
+
+    returnsService.createPurchaseReturn({
+      purchaseId: purchase.purchaseId,
+      returnDate: '2026-12-05',
+      lines: [{ purchaseItemId: purchaseItems[0].id, qty: 4 }],
+      settlementMode: 'invoice'
+    });
+
+    let openPurchases = purchasesService.listPurchases({ status: 'open' });
+    let openPurchaseRow = openPurchases.find((p) => p.id === purchase.purchaseId);
+    assert.ok(openPurchaseRow);
+    assert.equal(openPurchaseRow.returned_credit, 4000);
+    assert.equal(purchasesService.getPurchase(purchase.purchaseId).returned_credit, 4000);
+
+    returnsService.createPurchaseReturn({
+      purchaseId: purchase.purchaseId,
+      returnDate: '2026-12-05',
+      lines: [{ purchaseItemId: purchaseItems[0].id, qty: 6 }],
+      settlementMode: 'invoice'
+    });
+
+    openPurchases = purchasesService.listPurchases({ status: 'open' });
+    assert.equal(openPurchases.some((p) => p.id === purchase.purchaseId), false);
+    assert.equal(purchasesService.getPurchase(purchase.purchaseId).returned_credit, 10000);
+    assert.equal(suppliersService.getSupplierBalance(supplier.id), 20000);
+  });
+
+  it('aggregates duplicate return lines and rejects combined quantities exceeding remaining', () => {
+    const piece = unitsService.listUnits().find((u) => u.name === 'قطعة');
+    const supplier = suppliersService.createSupplier({
+      name: 'مورد التكرار',
+      company: 'شركة التكرار',
+      phone: '01011223344',
+      openingBalance: 0
+    });
+    const customer = customersService.createCustomer({
+      name: 'عميل التكرار',
+      phone: '01111223344',
+      openingBalance: 0
+    });
+    const product = productsService.createProduct({
+      name: 'لمبة ليد',
+      company: 'فيليبس',
+      mainSupplierId: supplier.id,
+      minorUnitId: piece.id,
+      minorPurchasePrice: 1500,
+      minorSalePrice: 2500
+    });
+    purchasesService.createPurchase({
+      supplierId: supplier.id,
+      invoiceNo: 'INIT-DUP-1',
+      purchaseDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 100, unitPrice: 1500 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+
+    const sale = salesService.createSale({
+      customerId: customer.id,
+      saleDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 10 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    const saleItems = salesService.getSaleItems(sale.saleId);
+    assert.equal(productsService.getProduct(product.id).stock_qty, 90);
+
+    // Duplicate lines whose combined qty (10 + 10 = 20) exceeds remaining (10) MUST throw & write nothing
+    assert.throws(() => {
+      returnsService.createSaleReturn({
+        saleId: sale.saleId,
+        returnDate: '2026-12-05',
+        lines: [
+          { saleItemId: saleItems[0].id, qty: 10 },
+          { saleItemId: saleItems[0].id, qty: 10 }
+        ],
+        settlementMode: 'invoice'
+      });
+    }, (err) => Boolean(err.userMessage));
+    assert.equal(productsService.getProduct(product.id).stock_qty, 90);
+
+    // Duplicate lines whose combined qty (3 + 4 = 7) fits remaining (10) succeed as aggregated qty 7
+    returnsService.createSaleReturn({
+      saleId: sale.saleId,
+      returnDate: '2026-12-05',
+      lines: [
+        { saleItemId: saleItems[0].id, qty: 3 },
+        { saleItemId: saleItems[0].id, qty: 4 }
+      ],
+      settlementMode: 'invoice'
+    });
+    assert.equal(productsService.getProduct(product.id).stock_qty, 97);
+    assert.equal(salesService.getSaleItems(sale.saleId)[0].returned_qty, 7);
+
+    // Purchase return duplicate-line guard
+    const purchase = purchasesService.createPurchase({
+      supplierId: supplier.id,
+      invoiceNo: 'DUP-P-1',
+      purchaseDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 5, unitPrice: 1500 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    const purchaseItems = purchasesService.getPurchaseItems(purchase.purchaseId);
+    assert.equal(productsService.getProduct(product.id).stock_qty, 102);
+
+    assert.throws(() => {
+      returnsService.createPurchaseReturn({
+        purchaseId: purchase.purchaseId,
+        returnDate: '2026-12-05',
+        lines: [
+          { purchaseItemId: purchaseItems[0].id, qty: 4 },
+          { purchaseItemId: purchaseItems[0].id, qty: 4 }
+        ],
+        settlementMode: 'invoice'
+      });
+    }, (err) => Boolean(err.userMessage));
+    assert.equal(productsService.getProduct(product.id).stock_qty, 102);
+
+    returnsService.createPurchaseReturn({
+      purchaseId: purchase.purchaseId,
+      returnDate: '2026-12-05',
+      lines: [
+        { purchaseItemId: purchaseItems[0].id, qty: 2 },
+        { purchaseItemId: purchaseItems[0].id, qty: 3 }
+      ],
+      settlementMode: 'invoice'
+    });
+    assert.equal(productsService.getProduct(product.id).stock_qty, 97);
+    assert.equal(purchasesService.getPurchaseItems(purchase.purchaseId)[0].returned_qty, 5);
+  });
+
+  it('links customer and supplier payments to specific invoices, updates open filters, cancellation, and return settlement', () => {
+    const piece = unitsService.listUnits().find((u) => u.name === 'قطعة');
+    const supplier = suppliersService.createSupplier({
+      name: 'مورد الدفعات المرتبطة',
+      company: 'شركة الدفعات',
+      phone: '01055667788',
+      openingBalance: 0
+    });
+    const customer = customersService.createCustomer({
+      name: 'عميل الدفعات المرتبطة',
+      phone: '01155667788',
+      openingBalance: 0
+    });
+    const product = productsService.createProduct({
+      name: 'قاطع أوتوماتيك',
+      company: 'شنايدر',
+      mainSupplierId: supplier.id,
+      minorUnitId: piece.id,
+      minorPurchasePrice: 5000,
+      minorSalePrice: 9000
+    });
+
+    // Stock 20 pieces via credit purchase (1000.00 EGP)
+    const stockPurchase = purchasesService.createPurchase({
+      supplierId: supplier.id,
+      invoiceNo: 'INIT-LINK-1',
+      purchaseDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 20, unitPrice: 5000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    assert.ok(stockPurchase.purchaseId);
+
+    // Create credit sale1 (180.00 EGP = 18000) and credit sale2 (100.00 EGP = 10000)
+    const sale1 = salesService.createSale({
+      customerId: customer.id,
+      saleDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 2, unitPrice: 9000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    const sale2 = salesService.createSale({
+      customerId: customer.id,
+      saleDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 1, unitPrice: 10000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+
+    const custTargets = customersService.getCustomerPaymentTargets(customer.id);
+    assert.equal(custTargets.openSales.length, 2);
+    assert.equal(custTargets.openSales.find((s) => s.id === sale1.saleId).remaining, 18000);
+    assert.equal(custTargets.openSales.find((s) => s.id === sale2.saleId).remaining, 10000);
+
+    // Overpaying sale1 (20000 > 18000) must throw even though total customer balance is 28000
+    assert.throws(() => {
+      customersService.recordCustomerPayment({
+        customerId: customer.id,
+        saleId: sale1.saleId,
+        amount: 20000,
+        safe: 'cash',
+        paidAt: '2026-12-05'
+      });
+    }, (err) => Boolean(err.userMessage));
+
+    // Pay sale1 in full (18000 cash)
+    customersService.recordCustomerPayment({
+      customerId: customer.id,
+      saleId: sale1.saleId,
+      amount: 18000,
+      safe: 'cash',
+      paidAt: '2026-12-05',
+      note: 'تحصيل فاتورة 1'
+    });
+
+    assert.equal(salesService.getSale(sale1.saleId).later_paid, 18000);
+    const openSalesAfterPay = salesService.listSales({ status: 'open' });
+    assert.equal(openSalesAfterPay.some((s) => s.id === sale1.saleId), false);
+    assert.equal(openSalesAfterPay.some((s) => s.id === sale2.saleId), true);
+
+    const recentSale1 = salesService.listRecentSales(10).find((s) => s.id === sale1.saleId);
+    assert.ok(recentSale1);
+    assert.equal(recentSale1.later_paid, 18000);
+
+    assert.equal(salesService.listSalePayments(sale1.saleId).length, 1);
+
+    const custStmt = customersService.getCustomerStatement(customer.id);
+    assert.ok(
+      custStmt.rows.some((r) => r.type === 'دفعة سداد' && r.href === `/sales/${sale1.saleId}` && r.credit === 18000)
+    );
+
+    // Return context on paid sale1 has invoiceOpenDebt === 0, so returning 1 item refunds cash instead of crediting
+    const sale1Ctx = returnsService.getSaleReturnContext(sale1.saleId);
+    assert.equal(sale1Ctx.invoiceOpenDebt, 0);
+    const sale1Items = salesService.getSaleItems(sale1.saleId);
+    const sale1Ret = returnsService.createSaleReturn({
+      saleId: sale1.saleId,
+      returnDate: '2026-12-05',
+      lines: [{ saleItemId: sale1Items[0].id, qty: 1 }],
+      settlementMode: 'invoice',
+      refundSafe: 'cash'
+    });
+    assert.equal(sale1Ret.credit, 0);
+    assert.equal(sale1Ret.refund, 9000);
+    assert.equal(customersService.getCustomerBalance(customer.id), 10000);
+
+    // Partial + full payment and cancellation on sale3 restores later_paid and open status
+    const sale3 = salesService.createSale({
+      customerId: customer.id,
+      saleDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 1, unitPrice: 9000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+    const pay3Part = customersService.recordCustomerPayment({
+      customerId: customer.id,
+      saleId: sale3.saleId,
+      amount: 5000,
+      safe: 'cash',
+      paidAt: '2026-12-05'
+    });
+    assert.equal(salesService.getSale(sale3.saleId).later_paid, 5000);
+    const pay3Rest = customersService.recordCustomerPayment({
+      customerId: customer.id,
+      saleId: sale3.saleId,
+      amount: 4000,
+      safe: 'cash',
+      paidAt: '2026-12-05'
+    });
+    assert.equal(salesService.getSale(sale3.saleId).later_paid, 9000);
+    assert.equal(salesService.listSales({ status: 'open' }).some((s) => s.id === sale3.saleId), false);
+
+    customersService.cancelCustomerPayment({ customerId: customer.id, paymentId: pay3Rest });
+    assert.equal(salesService.getSale(sale3.saleId).later_paid, 5000);
+    assert.equal(salesService.listSales({ status: 'open' }).some((s) => s.id === sale3.saleId), true);
+
+    customersService.cancelCustomerPayment({ customerId: customer.id, paymentId: pay3Part });
+    assert.equal(salesService.getSale(sale3.saleId).later_paid, 0);
+    assert.equal(salesService.listSales({ status: 'open' }).some((s) => s.id === sale3.saleId), true);
+
+    // Mirror for supplier / purchase payments
+    const p1 = purchasesService.createPurchase({
+      supplierId: supplier.id,
+      invoiceNo: 'LINK-P-1',
+      purchaseDate: '2026-12-05',
+      lines: [{ productId: product.id, unitType: 'minor', qty: 4, unitPrice: 5000 }],
+      paidCash: 0,
+      paidWallet: 0
+    });
+
+    const supTargets = suppliersService.getSupplierPaymentTargets(supplier.id);
+    const p1Target = supTargets.openPurchases.find((p) => p.id === p1.purchaseId);
+    assert.ok(p1Target);
+    assert.equal(p1Target.remaining, 20000);
+
+    // Overpaying p1 (25000 > 20000) must throw even though supplier total balance is larger
+    assert.throws(() => {
+      suppliersService.recordSupplierPayment({
+        supplierId: supplier.id,
+        purchaseId: p1.purchaseId,
+        amount: 25000,
+        safe: 'cash',
+        paidAt: '2026-12-05'
+      });
+    }, (err) => Boolean(err.userMessage));
+
+    const supPayId = suppliersService.recordSupplierPayment({
+      supplierId: supplier.id,
+      purchaseId: p1.purchaseId,
+      amount: 20000,
+      safe: 'cash',
+      paidAt: '2026-12-05',
+      note: 'سداد فاتورة توريد'
+    });
+
+    assert.equal(purchasesService.getPurchase(p1.purchaseId).later_paid, 20000);
+    assert.equal(purchasesService.listPurchases({ status: 'open' }).some((p) => p.id === p1.purchaseId), false);
+    assert.equal(purchasesService.listPurchasePayments(p1.purchaseId).length, 1);
+    assert.equal(returnsService.getPurchaseReturnContext(p1.purchaseId).invoiceOpenDebt, 0);
+
+    const supStmt = suppliersService.getSupplierStatement(supplier.id);
+    assert.ok(
+      supStmt.rows.some((r) => r.type === 'دفعة سداد' && r.href === `/purchases/${p1.purchaseId}` && r.credit === 20000)
+    );
+
+    suppliersService.cancelSupplierPayment({ supplierId: supplier.id, paymentId: supPayId });
+    assert.equal(purchasesService.getPurchase(p1.purchaseId).later_paid, 0);
+    assert.equal(purchasesService.listPurchases({ status: 'open' }).some((p) => p.id === p1.purchaseId), true);
+    assert.equal(returnsService.getPurchaseReturnContext(p1.purchaseId).invoiceOpenDebt, 20000);
   });
 });

@@ -88,6 +88,7 @@ function renderPage({ title, active, content, settings = {}, navBadges = null, f
   <main class="main focus-main">
     ${content}
   </main>
+  <script src="/js/toast.js?v=${ASSET_VERSION}"></script>
   <script src="/js/form-guard.js?v=${ASSET_VERSION}"></script>
   <script src="/js/searchable-select.js?v=${ASSET_VERSION}"></script>
 </body>
@@ -134,14 +135,40 @@ function renderPage({ title, active, content, settings = {}, navBadges = null, f
         <span class="sidebar-cta-label">فاتورة بيع جديدة</span>
       </a>
     </div>
+    <div class="sidebar-search-wrap">
+      <button type="button" class="sidebar-search-btn" data-open-palette data-tooltip="بحث سريع (Ctrl+K)">
+        <span class="sidebar-search-label">بحث سريع...</span>
+        <kbd class="sidebar-search-kbd" dir="ltr">Ctrl+K</kbd>
+      </button>
+    </div>
     <nav class="nav" aria-label="شاشات البرنامج">${nav}</nav>
   </aside>
   <main class="main">
     ${content}
   </main>
+  <dialog id="command-palette" class="shop-modal command-palette" aria-labelledby="cp-title">
+    <div class="cp-head"><h2 id="cp-title" class="sr-only">البحث السريع</h2><input type="search" id="cp-input" class="cp-input" placeholder="ابحث عن فاتورة، عميل، صنف، مورد…" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="cp-list" aria-autocomplete="list"><button type="button" class="btn btn-small btn-secondary" data-close-palette>Esc</button></div>
+    <div id="cp-list" class="cp-list" role="listbox" aria-label="نتائج البحث"></div>
+    <div id="cp-status" class="sr-only" aria-live="polite"></div>
+  </dialog>
+  <dialog id="shortcuts-modal" class="shop-modal shortcuts-modal" aria-labelledby="shortcuts-title">
+    <div class="modal-head"><h3 id="shortcuts-title">اختصارات الكيبورد</h3><button type="button" class="btn btn-small btn-secondary" data-close-shortcuts>إغلاق</button></div>
+    <div class="shortcuts-list">
+      <div class="shortcut-row"><span class="shortcut-desc">فتح البحث السريع</span><span class="shortcut-keys"><kbd dir="ltr">Ctrl + K</kbd> <span class="muted-small">(أو <kbd dir="ltr">Cmd + K</kbd>)</span></span></div>
+      <div class="shortcut-row"><span class="shortcut-desc">فاتورة بيع جديدة</span><span class="shortcut-keys"><kbd dir="ltr">F2</kbd></span></div>
+      <div class="shortcut-row"><span class="shortcut-desc">فاتورة توريد جديدة</span><span class="shortcut-keys"><kbd dir="ltr">Shift + F2</kbd></span></div>
+      <div class="shortcut-row"><span class="shortcut-desc">التركيز على البحث في الصفحة (أو فتح البحث السريع)</span><span class="shortcut-keys"><kbd dir="ltr">/</kbd></span></div>
+      <div class="shortcut-row"><span class="shortcut-desc">إغلاق النافذة المفتوحة</span><span class="shortcut-keys"><kbd dir="ltr">Esc</kbd></span></div>
+      <div class="shortcut-row"><span class="shortcut-desc">عرض اختصارات الكيبورد</span><span class="shortcut-keys"><kbd dir="ltr">?</kbd></span></div>
+    </div>
+  </dialog>
+  <script src="/js/toast.js?v=${ASSET_VERSION}"></script>
   <script src="/js/sidebar.js?v=${ASSET_VERSION}"></script>
   <script src="/js/form-guard.js?v=${ASSET_VERSION}"></script>
   <script src="/js/searchable-select.js?v=${ASSET_VERSION}"></script>
+  <script src="/js/command-palette.js?v=${ASSET_VERSION}"></script>
+  <script src="/js/shortcuts.js?v=${ASSET_VERSION}"></script>
+  <script src="/js/table-sort.js?v=${ASSET_VERSION}"></script>
 </body>
 </html>`;
 }
@@ -168,7 +195,7 @@ function renderErrorPage(title, message) {
 function renderErrors(errors) {
   if (!errors || !errors.length) return '';
 
-  return `<div class="alert-error" role="alert">
+  return `<div id="form-errors" tabindex="-1" data-error-summary class="alert-error" role="alert">
     <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
   </div>`;
 }

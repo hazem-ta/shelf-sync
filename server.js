@@ -1,6 +1,5 @@
 const app = require('./src/app');
 const { openBrowser } = require('./src/lib/browser');
-const { runAutoBackup } = require('./src/lib/backup');
 
 const HOST = '127.0.0.1';
 const PORT = 3000;
@@ -9,7 +8,6 @@ const url = `http://${HOST}:${PORT}`;
 const server = app.listen(PORT, HOST, () => {
   console.log(`Shop app is running at ${url}`);
   if (process.env.OPEN_BROWSER === '1') openBrowser(url);
-  runAutoBackup();
 });
 
 server.on('error', (error) => {

@@ -12,7 +12,22 @@
 
     form.dataset.submitting = '1';
 
-    const button = form.querySelector('button[type="submit"], input[type="submit"]');
-    if (button) button.disabled = true;
+    form.querySelectorAll('button[type="submit"], input[type="submit"]').forEach((button) => {
+      button.disabled = true;
+      if (button.tagName === 'INPUT') {
+        button.value = 'جارٍ الحفظ...';
+      } else {
+        button.textContent = 'جارٍ الحفظ...';
+      }
+    });
+  });
+
+  document.addEventListener('DOMContentLoaded', () => {
+    const errorSummary = document.getElementById('form-errors');
+    if (!errorSummary) return;
+
+    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    errorSummary.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+    errorSummary.focus({ preventScroll: true });
   });
 })();

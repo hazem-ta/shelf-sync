@@ -10,13 +10,14 @@ function productOptionLabel(p, mode) {
 
 function renderInvoiceLineRow(line, products, mode) {
   const selectedId = String(line.product_id || '');
+  const errs = line.errors || null;
   const options = products.map((p) => (
     `<option value="${p.id}"${String(p.id) === selectedId ? ' selected' : ''}>${escapeHtml(productOptionLabel(p, mode))}</option>`
   )).join('');
 
-  return `<tr class="line-row">
+  return `<tr class="line-row${errs ? ' has-row-error' : ''}">
     <td>
-      <select name="product_id" class="line-product" data-searchable data-placeholder="ابحث عن الصنف...">
+      <select name="product_id" class="line-product${errs && errs.product_id ? ' has-error' : ''}" data-searchable data-placeholder="ابحث عن الصنف..."${errs && errs.product_id ? ' aria-invalid="true"' : ''}>
         <option value="">اختار الصنف</option>
         ${options}
       </select>
@@ -27,11 +28,12 @@ function renderInvoiceLineRow(line, products, mode) {
       </select>
     </td>
     <td>
-      <input type="number" name="qty" class="line-qty" min="1" step="1" placeholder="1" value="${escapeHtml(line.qty)}">
+      <input type="number" name="qty" class="line-qty${errs && errs.qty ? ' has-error' : ''}" min="1" step="1" placeholder="1" value="${escapeHtml(line.qty)}"${errs && errs.qty ? ' aria-invalid="true"' : ''}>
     </td>
     <td>
-      <input type="text" name="unit_price" class="line-price" inputmode="decimal" value="${escapeHtml(line.unit_price)}">
+      <input type="text" name="unit_price" class="line-price${errs && errs.unit_price ? ' has-error' : ''}" inputmode="decimal" value="${escapeHtml(line.unit_price)}"${errs && errs.unit_price ? ' aria-invalid="true"' : ''}>
       ${mode === 'sale' ? '<div class="line-cost-warning" hidden></div>' : ''}
+      ${errs && errs.message ? `<div class="line-error-msg" role="alert">${escapeHtml(errs.message)}</div>` : ''}
     </td>
     <td class="line-total money" data-total="0">0.00 ج.م</td>
     <td><button type="button" class="btn btn-small btn-danger-soft remove-line">حذف</button></td>
@@ -102,9 +104,9 @@ function renderDefineMajorModal(units) {
   const unitOpts = units.map((u) => `<option value="${u.id}">${escapeHtml(u.name)}</option>`).join('');
 
   return `
-    <dialog id="define-major-modal" class="shop-modal">
+    <dialog id="define-major-modal" class="shop-modal" aria-labelledby="dm-title">
       <div class="modal-head">
-        <h3>تعريف وحدة كبرى للصنف</h3>
+        <h3 id="dm-title">تعريف وحدة كبرى للصنف</h3>
         <button type="button" class="btn btn-small btn-secondary" data-close-modal>إغلاق</button>
       </div>
       <div class="form">

@@ -11,14 +11,17 @@ const router = express.Router();
 function renderCustomersPage(req, res, { form = {}, errors = [], notice = '', search = '' } = {}) {
   const customers = customersService.listCustomers({ search });
   const totalDebt = customers.reduce((sum, c) => sum + Math.max(c.balance, 0), 0);
+  const isUnfilteredEmpty = !search && customers.length === 0;
+  const hasFormInput = Boolean(form.name || form.phone || form.address || form.opening_balance || form.note);
+  const openAddPanel = isUnfilteredEmpty || errors.length > 0 || hasFormInput;
 
   const rows = customers.map((customer) => `
     <tr>
       <td><strong>${escapeHtml(customer.name)}</strong></td>
       <td>${escapeHtml(customer.phone)}</td>
       <td>${customer.address ? escapeHtml(customer.address) : '—'}</td>
-      <td class="money">${formatMoney(customer.balance)}</td>
-      <td>${customer.sales_count}</td>
+      <td class="money" data-sort-value="${customer.balance}">${formatMoney(customer.balance)}</td>
+      <td data-sort-value="${customer.sales_count}">${customer.sales_count}</td>
       <td class="row-actions">
         <a class="link" href="/customers/${customer.id}">كشف الحساب</a>
         <a class="link" href="/customers/${customer.id}/edit">تعديل</a>
@@ -54,38 +57,42 @@ function renderCustomersPage(req, res, { form = {}, errors = [], notice = '', se
         </div>
       </section>
 
-      <section class="card">
-        <h2>إضافة عميل جديد</h2>
-        <form method="post" action="/customers" class="form-grid">
-          <label>
-            اسم العميل *
-            <input type="text" name="name" maxlength="120" value="${escapeHtml(form.name)}" required>
-          </label>
-          <label>
-            رقم الموبايل *
-            <input type="tel" name="phone" maxlength="40" value="${escapeHtml(form.phone)}" required>
-          </label>
-          <label>
-            العنوان (اختياري)
-            <input type="text" name="address" maxlength="200" value="${escapeHtml(form.address)}">
-          </label>
-          <label>
-            رصيد سابق على العميل (اختياري)
-            <input type="text" name="opening_balance" inputmode="decimal" placeholder="0.00" value="${escapeHtml(form.opening_balance)}">
-          </label>
-          <label>
-            ملاحظة (اختياري)
-            <input type="text" name="note" maxlength="300" value="${escapeHtml(form.note)}">
-          </label>
-          <div class="form-actions">
-            <button type="submit" class="btn">إضافة العميل</button>
+      <section class="card add-panel-card">
+        <details class="add-panel"${openAddPanel ? ' open' : ''}>
+          <summary class="add-panel-summary"><span>+ إضافة عميل جديد</span></summary>
+          <div class="add-panel-body">
+            <form method="post" action="/customers" class="form-grid">
+              <label>
+                اسم العميل *
+                <input type="text" name="name" maxlength="120" value="${escapeHtml(form.name)}" required>
+              </label>
+              <label>
+                رقم الموبايل *
+                <input type="tel" name="phone" maxlength="40" value="${escapeHtml(form.phone)}" required>
+              </label>
+              <label>
+                العنوان (اختياري)
+                <input type="text" name="address" maxlength="200" value="${escapeHtml(form.address)}">
+              </label>
+              <label>
+                رصيد سابق على العميل (اختياري)
+                <input type="text" name="opening_balance" inputmode="decimal" placeholder="0.00" value="${escapeHtml(form.opening_balance)}">
+              </label>
+              <label>
+                ملاحظة (اختياري)
+                <input type="text" name="note" maxlength="300" value="${escapeHtml(form.note)}">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn">إضافة العميل</button>
+              </div>
+            </form>
           </div>
-        </form>
+        </details>
       </section>
 
       <section class="card table-card">
         <div class="card-head">
-          <h2>كل العملاء</h2>
+          <h2>كل العملاء (${customers.length})</h2>
           <form method="get" action="/customers" class="search-form">
             <input type="search" name="q" value="${escapeHtml(search)}" placeholder="ابحث بالاسم أو الموبايل أو العنوان...">
             <button type="submit" class="btn btn-small btn-secondary">بحث</button>
@@ -94,20 +101,22 @@ function renderCustomersPage(req, res, { form = {}, errors = [], notice = '', se
         </div>
         ${customers.length ? `
           <div class="table-wrap">
-            <table>
+            <table data-sortable>
               <thead>
                 <tr>
-                  <th>العميل</th>
+                  <th data-sort="text">العميل</th>
                   <th>الموبايل</th>
                   <th>العنوان</th>
-                  <th>المتبقي عليه</th>
-                  <th>عدد الفواتير</th>
+                  <th data-sort="number">المتبقي عليه</th>
+                  <th data-sort="number">عدد الفواتير</th>
                   <th></th>
                 </tr>
               </thead>
               <tbody>${rows}</tbody>
             </table>
-          </div>` : '<div class="empty-state"><p>مفيش عملاء مطابقين. ضيف عميل جديد من الفورم فوق.</p></div>'}
+          </div>` : (search
+            ? '<div class="empty-state"><p>مفيش عملاء مطابقين. ضيف عميل جديد من الفورم فوق.</p><a class="btn btn-secondary" href="/customers">امسح البحث</a></div>'
+            : '<div class="empty-state"><p>مفيش عملاء مطابقين. ضيف عميل جديد من الفورم فوق.</p></div>')}
       </section>
     `
   }));
@@ -168,7 +177,29 @@ function renderCustomerDetailPage(req, res, customerId, { form = {}, errors = []
   if (!statement) return null;
 
   const { customer, balance, rows, payments } = statement;
+  const paymentTargets = statement.paymentTargets || { openingRemaining: 0, openSales: [] };
   const safes = getSafeBalances();
+
+  const targetOptions = paymentTargets.openSales.map((s) => ({
+    value: `sale:${s.id}`,
+    label: `فاتورة ${s.invoice_no} (${displayDate(s.sale_date)}) — متبقي ${formatMoney(s.remaining)}`,
+    remaining: moneyInput(s.remaining)
+  }));
+  if (paymentTargets.openingRemaining > 0) {
+    targetOptions.push({
+      value: 'opening',
+      label: `الرصيد السابق (الافتتاحي) — متبقي ${formatMoney(paymentTargets.openingRemaining)}`,
+      remaining: moneyInput(paymentTargets.openingRemaining)
+    });
+  }
+
+  const querySaleId = req.query && req.query.sale_id ? `sale:${String(req.query.sale_id).trim()}` : '';
+  let selectedTarget = form.payment_target || '';
+  if (!selectedTarget && querySaleId && targetOptions.some((o) => o.value === querySaleId)) {
+    selectedTarget = querySaleId;
+  } else if (!selectedTarget && targetOptions.length === 1) {
+    selectedTarget = targetOptions[0].value;
+  }
 
   const statementRows = rows.map((row) => `
     <tr>
@@ -181,6 +212,9 @@ function renderCustomerDetailPage(req, res, customerId, { form = {}, errors = []
     </tr>`).join('');
 
   const paymentRows = payments.slice().reverse().map((payment) => {
+    const targetCell = payment.sale_id && payment.sale_invoice_no
+      ? `<a class="link" href="/sales/${payment.sale_id}">فاتورة ${escapeHtml(payment.sale_invoice_no)}</a>`
+      : (customer.opening_balance > 0 ? 'الرصيد السابق' : 'حساب عام');
     const action = payment.cancelled_at
       ? '<span class="badge-cancelled">ملغي</span>'
       : `<form method="post" action="/customers/${customer.id}/payments/${payment.id}/cancel" class="inline-form" onsubmit="return confirm('متأكد إنك عايز تلغي الدفعة دي؟')"><button type="submit" class="btn btn-small btn-secondary">إلغاء</button></form>`;
@@ -188,6 +222,7 @@ function renderCustomerDetailPage(req, res, customerId, { form = {}, errors = []
     return `
     <tr${payment.cancelled_at ? ' class="is-cancelled"' : ''}>
       <td>${escapeHtml(displayDate(payment.paid_at))}</td>
+      <td>${targetCell}</td>
       <td>${renderSafeBadge(payment.safe)}</td>
       <td class="money">${formatMoney(payment.amount)}</td>
       <td>${payment.note ? escapeHtml(payment.note) : '—'}</td>
@@ -224,11 +259,18 @@ function renderCustomerDetailPage(req, res, customerId, { form = {}, errors = []
         </div>
 
         ${balance > 0 ? `
-          <h2 class="section-heading">تسجيل دفعة من العميل</h2>
+          <h2 class="section-heading" id="record-payment">تسجيل دفعة من العميل</h2>
           <form method="post" action="/customers/${customer.id}/payments" class="form-grid">
+            <label class="field-span-2">
+              السداد عن *
+              <select name="payment_target" id="payment-target-select" required>
+                ${targetOptions.length > 1 ? '<option value="">اختار الفاتورة أو الرصيد السابق...</option>' : ''}
+                ${targetOptions.map((opt) => `<option value="${escapeHtml(opt.value)}" data-remaining="${escapeHtml(opt.remaining)}"${selectedTarget === opt.value ? ' selected' : ''}>${escapeHtml(opt.label)}</option>`).join('')}
+              </select>
+            </label>
             <label>
               المبلغ
-              <input type="text" name="amount" inputmode="decimal" value="${escapeHtml(form.amount)}" required>
+              <input type="text" name="amount" id="payment-amount-input" inputmode="decimal" value="${escapeHtml(form.amount)}" required>
             </label>
             <label>
               التاريخ
@@ -247,7 +289,31 @@ function renderCustomerDetailPage(req, res, customerId, { form = {}, errors = []
             <div class="form-actions">
               <button type="submit" class="btn">تسجيل الدفعة</button>
             </div>
-          </form>` : '<p class="muted" style="margin-top:16px">مفيش متبقي على العميل ده حاليًا.</p>'}
+          </form>
+          <script>
+            (function () {
+              var sel = document.getElementById('payment-target-select');
+              var amt = document.getElementById('payment-amount-input');
+              if (!sel || !amt) return;
+              var hasQueryTarget = ${JSON.stringify(Boolean(querySaleId && selectedTarget === querySaleId))};
+              function syncTarget(isUserChange) {
+                var opt = sel.options[sel.selectedIndex];
+                var rem = opt && opt.dataset ? (opt.dataset.remaining || '') : '';
+                amt.placeholder = rem;
+                if ((isUserChange || hasQueryTarget) && (amt.value === '' || amt.dataset.autoFilled === '1')) {
+                  amt.value = rem;
+                  amt.dataset.autoFilled = rem ? '1' : '0';
+                }
+              }
+              amt.addEventListener('input', function () {
+                amt.dataset.autoFilled = '0';
+              });
+              sel.addEventListener('change', function () {
+                syncTarget(true);
+              });
+              syncTarget(false);
+            })();
+          </script>` : '<p class="muted" style="margin-top:16px">مفيش متبقي على العميل ده حاليًا.</p>'}
       </section>
 
       <section class="card table-card">
@@ -281,6 +347,7 @@ function renderCustomerDetailPage(req, res, customerId, { form = {}, errors = []
               <thead>
                 <tr>
                   <th>التاريخ</th>
+                  <th>الفاتورة / الحساب</th>
                   <th>الخزنة</th>
                   <th>المبلغ</th>
                   <th>ملاحظة</th>
@@ -416,11 +483,26 @@ router.post('/:id/payments', (req, res, next) => {
   if (!customer) return next();
 
   const form = {
+    payment_target: String(req.body.payment_target || '').trim(),
     amount: String(req.body.amount || '').trim(),
     paid_at: String(req.body.paid_at || '').trim(),
     safe: String(req.body.safe || 'cash'),
     note: String(req.body.note || '').trim()
   };
+
+  let saleId = null;
+  let forOpeningBalance = false;
+  const saleMatch = /^sale:(\d+)$/.exec(form.payment_target);
+  if (form.payment_target === 'opening') {
+    forOpeningBalance = true;
+  } else if (saleMatch) {
+    saleId = Number(saleMatch[1]);
+  } else {
+    return res.send(renderCustomerDetailPage(req, res, customer.id, {
+      form,
+      errors: ['اختار الفاتورة أو الرصيد السابق اللي بتسدد عليه.']
+    }));
+  }
 
   const amount = parseMoney(form.amount);
   if (amount === null || amount <= 0) {
@@ -433,6 +515,8 @@ router.post('/:id/payments', (req, res, next) => {
   try {
     customersService.recordCustomerPayment({
       customerId: customer.id,
+      saleId,
+      forOpeningBalance,
       amount,
       safe: form.safe,
       paidAt: form.paid_at,

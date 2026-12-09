@@ -8,7 +8,9 @@ const { isValidSafe, assertSafeHasFunds } = require('./safesService');
 const { domainError } = require('./errors');
 
 function defaultInvoiceRefundSafe(invoice) {
-  if (invoice.paid_wallet > invoice.paid_cash) return 'wallet';
+  const totalWallet = invoice.paid_wallet + (invoice.later_paid_wallet || 0);
+  const totalCash = invoice.paid_cash + (invoice.later_paid_cash || 0);
+  if (totalWallet > totalCash) return 'wallet';
   return 'cash';
 }
 
@@ -87,7 +89,8 @@ function getSaleReturnContext(saleId) {
   const items = getSaleItems(sale.id);
   const { returnedTotal, priorCredits } = getReturnedInvoiceTotals('sale_returns', 'sale_id', sale.id);
   const partyBalance = sale.customer_id ? getCustomerBalance(sale.customer_id) : 0;
-  const invoiceInitialDebt = Math.max(0, sale.total - (sale.paid_cash + sale.paid_wallet));
+  const invoicePaid = sale.paid_cash + sale.paid_wallet + (sale.later_paid || 0);
+  const invoiceInitialDebt = Math.max(0, sale.total - invoicePaid);
   const invoiceOpenDebt = Math.min(
     Math.max(0, invoiceInitialDebt - priorCredits),
     Math.max(0, partyBalance)
@@ -114,7 +117,8 @@ function getPurchaseReturnContext(purchaseId) {
   const items = getPurchaseItems(purchase.id);
   const { returnedTotal, priorCredits } = getReturnedInvoiceTotals('purchase_returns', 'purchase_id', purchase.id);
   const partyBalance = getSupplierBalance(purchase.supplier_id);
-  const invoiceInitialDebt = Math.max(0, purchase.total - (purchase.paid_cash + purchase.paid_wallet));
+  const invoicePaid = purchase.paid_cash + purchase.paid_wallet + (purchase.later_paid || 0);
+  const invoiceInitialDebt = Math.max(0, purchase.total - invoicePaid);
   const invoiceOpenDebt = Math.min(
     Math.max(0, invoiceInitialDebt - priorCredits),
     Math.max(0, partyBalance)
@@ -132,6 +136,50 @@ function getPurchaseReturnContext(purchaseId) {
     hasOlderAccountDebt: partyBalance > invoiceOpenDebt,
     defaultSafe: defaultInvoiceRefundSafe(purchase)
   };
+}
+
+/** Aggregate duplicate requested item IDs before validating remaining returnable quantities. */
+function aggregateReturnLines(items, lines, idKey) {
+  const byId = new Map();
+
+  for (const req of lines) {
+    const item = items.find((i) => i.id === Number(req[idKey]));
+    if (!item) throw domainError('فيه صنف مش موجود في الفاتورة دي.');
+
+    const qty = Number(req.qty);
+    if (!Number.isInteger(qty) || qty < 1) {
+      throw domainError(`الكمية المرتجعة للمنتج "${item.product_name}" لازم تكون عدد صحيح 1 على الأقل.`);
+    }
+
+    const existing = byId.get(item.id);
+    if (existing) {
+      existing.qty += qty;
+    } else {
+      byId.set(item.id, { item, qty });
+    }
+  }
+
+  const computedLines = [];
+  for (const { item, qty } of byId.values()) {
+    const remaining = item.qty - item.returned_qty;
+    if (qty > remaining) {
+      throw domainError(`الكمية المرتجعة من "${item.product_name}" أكبر من المتبقي في الفاتورة (${remaining} ${item.unit_label}).`);
+    }
+
+    const lineTotal = computeReturnLineTotal(item, qty);
+    if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
+      throw domainError(`إجمالي المرتجع للمنتج "${item.product_name}" غير صحيح.`);
+    }
+
+    computedLines.push({
+      item,
+      qty,
+      baseQty: qty * item.unit_factor,
+      lineTotal
+    });
+  }
+
+  return computedLines;
 }
 
 function createSaleReturn({
@@ -155,33 +203,7 @@ function createSaleReturn({
     if (!sale) throw domainError('فاتورة البيع مش موجودة.');
 
     const items = getSaleItems(sale.id);
-    const computedLines = [];
-
-    for (const req of lines) {
-      const item = items.find((i) => i.id === Number(req.saleItemId));
-      if (!item) throw domainError('فيه صنف مش موجود في الفاتورة دي.');
-
-      const qty = Number(req.qty);
-      const remaining = item.qty - item.returned_qty;
-      if (!Number.isInteger(qty) || qty < 1) {
-        throw domainError(`الكمية المرتجعة للمنتج "${item.product_name}" لازم تكون عدد صحيح 1 على الأقل.`);
-      }
-      if (qty > remaining) {
-        throw domainError(`الكمية المرتجعة من "${item.product_name}" أكبر من المتبقي في الفاتورة (${remaining} ${item.unit_label}).`);
-      }
-
-      const lineTotal = computeReturnLineTotal(item, qty);
-      if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
-        throw domainError(`إجمالي المرتجع للمنتج "${item.product_name}" غير صحيح.`);
-      }
-
-      computedLines.push({
-        item,
-        qty,
-        baseQty: qty * item.unit_factor,
-        lineTotal
-      });
-    }
+    const computedLines = aggregateReturnLines(items, lines, 'saleItemId');
 
     const grossTotal = computedLines.reduce((sum, l) => sum + l.lineTotal, 0);
     const { returnedTotal, priorCredits } = getReturnedInvoiceTotals('sale_returns', 'sale_id', sale.id);
@@ -196,7 +218,7 @@ function createSaleReturn({
       hasParty: Boolean(sale.customer_id),
       partyBalance,
       invoiceTotal: sale.total,
-      invoicePaid: sale.paid_cash + sale.paid_wallet,
+      invoicePaid: sale.paid_cash + sale.paid_wallet + (sale.later_paid || 0),
       priorCredits,
       netReturn: total,
       settlementMode: sale.customer_id ? mode : 'invoice'
@@ -278,34 +300,7 @@ function createPurchaseReturn({
     if (!purchase) throw domainError('فاتورة التوريد مش موجودة.');
 
     const items = getPurchaseItems(purchase.id);
-    const computedLines = [];
-
-    for (const req of lines) {
-      const item = items.find((i) => i.id === Number(req.purchaseItemId));
-      if (!item) throw domainError('فيه صنف مش موجود في الفاتورة دي.');
-
-      const qty = Number(req.qty);
-      const remaining = item.qty - item.returned_qty;
-      if (!Number.isInteger(qty) || qty < 1) {
-        throw domainError(`الكمية المرتجعة للمنتج "${item.product_name}" لازم تكون عدد صحيح 1 على الأقل.`);
-      }
-      if (qty > remaining) {
-        throw domainError(`الكمية المرتجعة من "${item.product_name}" أكبر من المتبقي في الفاتورة (${remaining} ${item.unit_label}).`);
-      }
-
-      const baseQty = qty * item.unit_factor;
-      const lineTotal = computeReturnLineTotal(item, qty);
-      if (!Number.isSafeInteger(lineTotal) || lineTotal <= 0) {
-        throw domainError(`إجمالي المرتجع للمنتج "${item.product_name}" غير صحيح.`);
-      }
-
-      computedLines.push({
-        item,
-        qty,
-        baseQty,
-        lineTotal
-      });
-    }
+    const computedLines = aggregateReturnLines(items, lines, 'purchaseItemId');
 
     const grossTotal = computedLines.reduce((sum, l) => sum + l.lineTotal, 0);
     const { returnedTotal, priorCredits } = getReturnedInvoiceTotals('purchase_returns', 'purchase_id', purchase.id);
@@ -320,7 +315,7 @@ function createPurchaseReturn({
       hasParty: true,
       partyBalance,
       invoiceTotal: purchase.total,
-      invoicePaid: purchase.paid_cash + purchase.paid_wallet,
+      invoicePaid: purchase.paid_cash + purchase.paid_wallet + (purchase.later_paid || 0),
       priorCredits,
       netReturn: total,
       settlementMode: mode

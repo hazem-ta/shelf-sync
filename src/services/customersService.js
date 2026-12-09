@@ -147,7 +147,40 @@ function updateCustomer(id, { name, phone, address = '', openingBalance = 0, not
   })();
 }
 
-function recordCustomerPayment({ customerId, amount, safe, paidAt, note = '' }) {
+function getCustomerPaymentTargets(customerId) {
+  const customer = getCustomer(customerId);
+  if (!customer) return { openingRemaining: 0, openSales: [] };
+
+  const balance = Math.max(0, getCustomerBalance(customer.id));
+  const openingPaidRow = db.prepare(`
+    SELECT COALESCE(SUM(amount), 0) AS total
+    FROM customer_payments
+    WHERE customer_id = ? AND sale_id IS NULL AND cancelled_at IS NULL
+  `).get(customer.id);
+  const openingPaid = openingPaidRow ? openingPaidRow.total : 0;
+  const openingRemaining = Math.min(Math.max(0, customer.opening_balance - openingPaid), balance);
+
+  const sales = db.prepare(`
+    SELECT s.*,
+      (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.cancelled_at IS NULL) AS later_paid,
+      (SELECT COALESCE(SUM(sr.credit), 0) FROM sale_returns sr WHERE sr.sale_id = s.id) AS returned_credit
+    FROM sales s
+    WHERE s.customer_id = ?
+    ORDER BY s.sale_date ASC, s.id ASC
+  `).all(customer.id);
+
+  const openSales = sales
+    .map((s) => {
+      const rawRemaining = Math.max(0, s.total - s.paid_cash - s.paid_wallet - s.later_paid - s.returned_credit);
+      const remaining = Math.min(rawRemaining, balance);
+      return { ...s, remaining };
+    })
+    .filter((s) => s.remaining > 0);
+
+  return { openingRemaining, openSales };
+}
+
+function recordCustomerPayment({ customerId, saleId = null, forOpeningBalance = false, amount, safe, paidAt, note = '' }) {
   const id = Number(customerId);
   const cleanNote = String(note || '').trim();
   if (!Number.isSafeInteger(amount) || amount <= 0) throw domainError('اكتب مبلغ صحيح أكبر من صفر.');
@@ -155,6 +188,20 @@ function recordCustomerPayment({ customerId, amount, safe, paidAt, note = '' }) 
   if (!isValidDateInput(paidAt)) throw domainError('اختار تاريخ صحيح.');
   if (isFutureDate(paidAt)) throw domainError('تاريخ الدفعة مش ممكن يكون في المستقبل.');
   if (cleanNote.length > 300) throw domainError('الملاحظة طويلة جدًا.');
+
+  const hasSaleId = saleId !== null && saleId !== undefined && String(saleId).trim() !== '';
+  const isOpening = Boolean(forOpeningBalance);
+  if ((hasSaleId && isOpening) || (!hasSaleId && !isOpening)) {
+    throw domainError('اختار الفاتورة أو الرصيد السابق اللي بتسدد عليه.');
+  }
+
+  let targetSaleId = null;
+  if (hasSaleId) {
+    targetSaleId = Number(saleId);
+    if (!Number.isInteger(targetSaleId) || targetSaleId <= 0) {
+      throw domainError('اختار الفاتورة أو الرصيد السابق اللي بتسدد عليه.');
+    }
+  }
 
   return db.transaction(() => {
     const customer = getCustomer(id);
@@ -166,10 +213,46 @@ function recordCustomerPayment({ customerId, amount, safe, paidAt, note = '' }) 
       throw domainError('المبلغ أكبر من المتبقي على العميل.');
     }
 
+    let resolvedSaleId = null;
+    if (isOpening) {
+      const openingPaidRow = db.prepare(`
+        SELECT COALESCE(SUM(amount), 0) AS total
+        FROM customer_payments
+        WHERE customer_id = ? AND sale_id IS NULL AND cancelled_at IS NULL
+      `).get(customer.id);
+      const openingPaid = openingPaidRow ? openingPaidRow.total : 0;
+      const openingRemaining = Math.max(0, customer.opening_balance - openingPaid);
+      if (openingRemaining <= 0) {
+        throw domainError('الرصيد السابق للعميل ده مسدد بالكامل بالفعل.');
+      }
+      if (amount > openingRemaining) {
+        throw domainError('المبلغ أكبر من المتبقي على الرصيد السابق.');
+      }
+    } else {
+      const sale = db.prepare(`
+        SELECT s.*,
+          (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp WHERE cp.sale_id = s.id AND cp.cancelled_at IS NULL) AS later_paid,
+          (SELECT COALESCE(SUM(sr.credit), 0) FROM sale_returns sr WHERE sr.sale_id = s.id) AS returned_credit
+        FROM sales s
+        WHERE s.id = ? AND s.customer_id = ?
+      `).get(targetSaleId, customer.id);
+      if (!sale) {
+        throw domainError('الفاتورة المختارة مش موجودة أو مش تابعة للعميل ده.');
+      }
+      const saleRemaining = Math.max(0, sale.total - sale.paid_cash - sale.paid_wallet - sale.later_paid - sale.returned_credit);
+      if (saleRemaining <= 0) {
+        throw domainError('الفاتورة دي مسددة بالكامل بالفعل.');
+      }
+      if (amount > saleRemaining) {
+        throw domainError('المبلغ أكبر من المتبقي على الفاتورة المختارة.');
+      }
+      resolvedSaleId = sale.id;
+    }
+
     const result = db.prepare(`
-      INSERT INTO customer_payments (customer_id, amount, safe, paid_at, note)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(customer.id, amount, safe, paidAt, cleanNote);
+      INSERT INTO customer_payments (customer_id, sale_id, amount, safe, paid_at, note)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(customer.id, resolvedSaleId, amount, safe, paidAt, cleanNote);
 
     return Number(result.lastInsertRowid);
   })();
@@ -208,7 +291,13 @@ function getCustomerStatement(customerId) {
     WHERE s.customer_id = ?
     ORDER BY sr.return_date ASC, sr.id ASC
   `).all(customer.id);
-  const payments = db.prepare('SELECT * FROM customer_payments WHERE customer_id = ? ORDER BY paid_at ASC, id ASC').all(customer.id);
+  const payments = db.prepare(`
+    SELECT cp.*, s.invoice_no AS sale_invoice_no
+    FROM customer_payments cp
+    LEFT JOIN sales s ON s.id = cp.sale_id
+    WHERE cp.customer_id = ?
+    ORDER BY cp.paid_at ASC, cp.id ASC
+  `).all(customer.id);
 
   const entries = [];
 
@@ -243,15 +332,18 @@ function getCustomerStatement(customerId) {
 
   for (const p of payments) {
     if (p.cancelled_at) continue;
+    const hasSale = Boolean(p.sale_id && p.sale_invoice_no);
     entries.push({
       date: p.paid_at,
       createdAt: p.created_at,
       sortOrder: 30,
       type: 'دفعة سداد',
-      description: `دفعة (${safeLabel(p.safe)})${p.note ? ` — ${p.note}` : ''}`,
+      description: hasSale
+        ? `دفعة سداد فاتورة ${p.sale_invoice_no} (${safeLabel(p.safe)})${p.note ? ` — ${p.note}` : ''}`
+        : `${customer.opening_balance > 0 ? 'دفعة على الرصيد السابق' : 'دفعة سداد'} (${safeLabel(p.safe)})${p.note ? ` — ${p.note}` : ''}`,
       debit: 0,
       credit: p.amount,
-      href: null
+      href: hasSale ? `/sales/${p.sale_id}` : null
     });
   }
 
@@ -290,7 +382,8 @@ function getCustomerStatement(customerId) {
     rows,
     sales,
     returns,
-    payments
+    payments,
+    paymentTargets: getCustomerPaymentTargets(customer.id)
   };
 }
 
@@ -299,6 +392,7 @@ module.exports = {
   getCustomerDebtTotal,
   listCustomers,
   getCustomer,
+  getCustomerPaymentTargets,
   createCustomer,
   updateCustomer,
   recordCustomerPayment,
